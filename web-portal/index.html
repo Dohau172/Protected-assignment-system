@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hệ thống Giao & Nộp bài tập bảo vệ v1.6 — Web Portal</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <!-- Màn hình đăng nhập -->
+  <section id="login-view" class="login-wrapper">
+    <div class="login-card">
+      <div class="brand-badge">URD / SRS / API v1.6</div>
+      <h1>Hệ thống Giao & Nộp bài tập</h1>
+      <p class="subtitle">
+        Web Portal dùng cho nghiệp vụ chung. Bài tập có
+        <code>protectionRequired = true</code> bắt buộc mở bằng Windows Desktop App.
+      </p>
+
+      <form id="login-form" class="form-stack">
+        <label>
+          Email
+          <input id="login-email" type="email" placeholder="sv1@edu.vn" required />
+        </label>
+        <label>
+          Mật khẩu
+          <input id="login-password" type="password" placeholder="Demo@123" required />
+        </label>
+        <button type="submit" class="btn btn-primary btn-block">Đăng nhập</button>
+      </form>
+
+      <div class="demo-accounts">
+        <div class="demo-title">Tài khoản demo (mật khẩu: <code>Demo@123</code>)</div>
+        <div class="demo-grid">
+          <button type="button" class="chip" data-email="sv1@edu.vn">Student (sv1)</button>
+          <button type="button" class="chip" data-email="gv1@edu.vn">Lecturer SE101 (gv1)</button>
+          <button type="button" class="chip" data-email="gv2@edu.vn">Lecturer MA201 (gv2)</button>
+          <button type="button" class="chip" data-email="admin1@edu.vn">Admin thường</button>
+          <button type="button" class="chip" data-email="superadmin1@edu.vn">Admin Cấp cao 1</button>
+          <button type="button" class="chip" data-email="superadmin2@edu.vn">Admin Cấp cao 2</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Ứng dụng chính sau đăng nhập -->
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <strong>Protected Assign</strong>
+        <span class="badge badge-info">v1.6</span>
+      </div>
+      <div id="user-card" class="user-card"></div>
+      <nav id="nav-links" class="nav-links"></nav>
+      <div class="sidebar-footer">
+        <button id="logout-btn" class="btn btn-ghost btn-block">Đăng xuất</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h2 id="page-title">Tổng quan</h2>
+          <p id="page-subtitle" class="muted"></p>
+        </div>
+        <div id="config-badges" class="topbar-badges"></div>
+      </header>
+      <div id="view-container"></div>
+    </main>
+  </div>
+
+  <!-- Modal xem trước PDF / thao tác nhanh -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Chi tiết</h3>
+        <button id="modal-close" class="btn btn-ghost">Đóng</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

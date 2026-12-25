@@ -1,0 +1,6 @@
+node_modules/
+backend/data/
+desktop-client/node_modules/
+desktop-client/dist/
+.env
+*.log

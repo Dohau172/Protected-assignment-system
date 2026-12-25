@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' http://127.0.0.1:3000 http://localhost:3000 blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
+  <title>Protected Assignment Viewer v1.6</title>
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: #0f172a; color: #f8fafc; }
+    .hidden { display: none !important; }
+    .panel { max-width: 520px; margin: 48px auto; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 28px; }
+    h1, h2 { margin: 0 0 8px; }
+    p { color: #cbd5e1; font-size: 13px; margin: 0 0 16px; }
+    label { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; font-size: 13px; }
+    input, button { font: inherit; padding: 9px 12px; border-radius: 8px; }
+    input { border: 1px solid #475569; background: #0f172a; color: #f8fafc; user-select: text; -webkit-user-select: text; }
+    button { border: none; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; }
+    button.secondary { background: #334155; }
+    button.danger { background: #dc2626; }
+    .asg-item { display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 12px; border-radius: 8px; margin-bottom: 8px; gap: 12px; }
+    .status-bar { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; background: #1e293b; border-bottom: 1px solid #334155; font-size: 12px; }
+    .badge { padding: 3px 8px; border-radius: 999px; background: #059669; color: #fff; font-weight: 600; }
+    .badge.warn { background: #d97706; }
+    .badge.err { background: #dc2626; }
+    .viewer-stage { position: relative; height: calc(100vh - 50px); background: #020617; overflow: hidden; }
+    .pdf-object { width: 100%; height: 100%; border: none; }
+    /* Watermark động chống chụp bằng thiết bị ngoài (FR-VIEW-05) */
+    .watermark-layer {
+      position: absolute; inset: 0; pointer-events: none; z-index: 50;
+      display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(3, 1fr);
+      place-items: center; overflow: hidden;
+    }
+    .wm-text {
+      transform: rotate(-28deg);
+      color: rgba(239, 68, 68, 0.22);
+      font-weight: 700;
+      font-size: 14px;
+      text-align: center;
+      white-space: nowrap;
+      transition: transform 1.2s ease;
+    }
+    .error-box { background: #7f1d1d; color: #fee2e2; padding: 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <!-- Màn đăng nhập -->
+  <section id="login-panel" class="panel">
+    <h1>Protected Assignment Viewer</h1>
+    <p>Windows Desktop App v1.6 — Kích hoạt <code>WDA_EXCLUDEFROMCAPTURE</code> &amp; kiểm tra VM/RDP Fail-closed.</p>
+    <div id="login-error" class="error-box hidden"></div>
+    <form id="login-form">
+      <label>Email <input id="email" type="email" value="sv1@edu.vn" required /></label>
+      <label>Mật khẩu <input id="password" type="password" value="Demo@123" required /></label>
+      <button type="submit" style="width:100%">Đăng nhập</button>
+    </form>
+  </section>
+
+  <!-- Danh sách đề bài -->
+  <section id="list-panel" class="panel hidden" style="max-width:720px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+      <h2>Bài tập được giao</h2>
+      <button id="logout-btn" class="secondary">Đăng xuất</button>
+    </div>
+    <div id="client-meta" style="font-size:12px;color:#93c5fd;margin-bottom:12px"></div>
+    <div id="list-error" class="error-box hidden"></div>
+    <div id="asg-list"></div>
+  </section>
+
+  <!-- Cửa sổ xem đề bảo vệ -->
+  <section id="viewer-panel" class="hidden">
+    <div class="status-bar">
+      <div>
+        <strong id="viewer-title">Đề bài</strong>
+        &nbsp;|&nbsp; <span id="badge-wda" class="badge">WDA: ACTIVE</span>
+        &nbsp;<span id="badge-hb" class="badge">Heartbeat: ACTIVE</span>
+      </div>
+      <div>
+        <button id="close-viewer-btn" class="danger" style="padding:5px 12px">Đóng đề &amp; xóa bộ nhớ</button>
+      </div>
+    </div>
+    <div class="viewer-stage">
+      <iframe id="pdf-frame" class="pdf-object"></iframe>
+      <div id="watermark-layer" class="watermark-layer"></div>
+    </div>
+  </section>
+
+  <script>
+    // Lớp bảo vệ phụ trợ phía renderer (FR-VIEW-08 / AT-VIEW-01)
+    ['copy', 'cut', 'paste', 'contextmenu', 'dragstart', 'selectstart'].forEach((evt) => {
+      document.addEventListener(evt, (e) => {
+        if (!document.getElementById('viewer-panel').classList.contains('hidden')) {
+          e.preventDefault();
+        }
+      });
+    });
+
+    const state = { apiBase: '', token: '', sessionId: '', hbTimer: null, wmTimer: null, blobUrl: null };
+    const $ = (id) => document.getElementById(id);
+
+    async function api(path, opts = {}) {
+      const headers = { ...(opts.headers || {}) };
+      if (state.token) headers.Authorization = `Bearer ${state.token}`;
+      if (opts.body && typeof opts.body === 'object') {
+        headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(opts.body);
+      }
+      const res = await fetch(`${state.apiBase}${path}`, { ...opts, headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err = new Error(`[${data.code || res.status}] ${data.message || res.statusText}`);
+        err.status = res.status;
+        err.code = data.code;
+        throw err;
+      }
+      return data;
+    }
+
+    function wipeViewerContent(reasonMsg) {
+      clearInterval(state.hbTimer);
+      clearInterval(state.wmTimer);
+      $('pdf-frame').src = 'about:blank';
+      $('watermark-layer').innerHTML = '';
+      if (state.blobUrl) {
+        URL.revokeObjectURL(state.blobUrl);
+        state.blobUrl = null;
+      }
+      state.sessionId = '';
+      $('viewer-panel').classList.add('hidden');
+      $('list-panel').classList.remove('hidden');
+      if (reasonMsg) {
+        $('list-error').textContent = reasonMsg;
+        $('list-error').classList.remove('hidden');
+      }
+    }
+
+    function renderWatermark(text) {
+      const layer = $('watermark-layer');
+      layer.innerHTML = '';
+      for (let i = 0; i < 9; i++) {
+        const span = document.createElement('div');
+        span.className = 'wm-text';
+        span.textContent = text;
+        layer.appendChild(span);
+      }
+      clearInterval(state.wmTimer);
+      state.wmTimer = setInterval(() => {
+        const ts = new Date().toLocaleTimeString('vi-VN');
+        layer.querySelectorAll('.wm-text').forEach((node) => {
+          const dx = Math.round((Math.random() - 0.5) * 40);
+          const dy = Math.round((Math.random() - 0.5) * 28);
+          node.style.transform = `translate(${dx}px, ${dy}px) rotate(-28deg)`;
+          node.textContent = `${text.split('|').slice(0, 3).join(' | ')} | ${ts}`;
+        });
+      }, 4000);
+    }
+
+    async function openProtectedAssignment(assignmentId, takeover = false) {
+      $('list-error').classList.add('hidden');
+      try {
+        const meta = await window.protectedViewer.getClientMeta();
+        // 1. Tạo phiên xem (hỗ trợ takeover nếu đã có phiên cũ)
+        const sess = await api(`/assignments/${assignmentId}/viewer-sessions`, {
+          method: 'POST',
+          body: { platform: meta.platform, appVersion: meta.appVersion, osBuild: meta.osBuild, takeover },
+        });
+        state.sessionId = sess.sessionId;
+
+        // 2. Kiểm tra môi trường VM/RDP/AnyDesk/TeamViewer (Fail-closed)
+        const env = await window.protectedViewer.checkEnvironment();
+        await api(`/viewer-sessions/${sess.sessionId}/environment-check`, {
+          method: 'POST',
+          body: { status: env.status, osBuild: env.osBuild, appVersion: meta.appVersion, findings: env.findings },
+        });
+
+        // 3. Báo trạng thái WDA_EXCLUDEFROMCAPTURE + clientHardening (Fail-closed)
+        await api(`/viewer-sessions/${sess.sessionId}/protection-status`, {
+          method: 'POST',
+          body: {
+            status: meta.protectionStatus,
+            osBuild: meta.osBuild,
+            appVersion: meta.appVersion,
+            errorCode: meta.protectionError,
+            clientHardening: meta.clientHardening,
+          },
+        });
+
+        // 4. Tải nội dung đề bảo vệ (Cache-Control: no-store)
+        const content = await api(`/viewer-sessions/${sess.sessionId}/content`);
+        const bytes = Uint8Array.from(atob(content.pdfBase64), (c) => c.charCodeAt(0));
+        const blob = new Blob([bytes], { type: 'application/pdf' });
+        state.blobUrl = URL.createObjectURL(blob);
+
+        $('viewer-title').textContent = `${content.assignment.code} — ${content.assignment.title}`;
+        $('pdf-frame').src = `${state.blobUrl}#toolbar=0&navpanes=0&scrollbar=0`;
+        renderWatermark(content.watermark.text);
+        $('list-panel').classList.add('hidden');
+        $('viewer-panel').classList.remove('hidden');
+
+        // 5. Gửi Heartbeat định kỳ 10 giây; gặp 410 SESSION_REVOKED_BY_TAKEOVER phải xóa đề ngay
+        state.hbTimer = setInterval(async () => {
+          try {
+            const hb = await api(`/viewer-sessions/${state.sessionId}/heartbeat`, { method: 'POST', body: {} });
+            $('badge-hb').textContent = `Heartbeat: ${hb.state}`;
+            $('badge-hb').className = hb.state === 'ACTIVE' ? 'badge' : 'badge warn';
+          } catch (err) {
+            if (err.status === 410) {
+              wipeViewerContent(`Phiên xem đã bị thu hồi: ${err.message}`);
+            } else {
+              $('badge-hb').textContent = 'Heartbeat: RECONNECTING';
+              $('badge-hb').className = 'badge warn';
+            }
+          }
+        }, 10_000);
+      } catch (err) {
+        if (err.code === 'ACTIVE_SESSION_EXISTS' && !takeover) {
+          const ok = confirm(`${err.message}\n\nBạn có muốn chuyển phiên sang máy này (Session Takeover)?`);
+          if (ok) return openProtectedAssignment(assignmentId, true);
+        }
+        wipeViewerContent(err.message);
+      }
+    }
+
+    async function loadAssignments() {
+      const meta = await window.protectedViewer.getClientMeta();
+      $('client-meta').textContent = `Platform: ${meta.platform} | OS: ${meta.osBuild} | WDA_EXCLUDEFROMCAPTURE: ${meta.protectionStatus}`;
+      const { items } = await api('/assignments');
+      $('asg-list').innerHTML = items.map((a) => `
+        <div class="asg-item">
+          <div>
+            <strong>${a.code}</strong> — ${a.title}
+            <div style="font-size:12px;color:#94a3b8">Bảo vệ: ${a.protectionRequired ? 'Bắt buộc Windows App' : 'Mở tự do'} | Takeover: ${a.maxTakeovers}</div>
+          </div>
+          <button onclick="openProtectedAssignment('${a.id}', false)">Mở đề</button>
+        </div>
+      `).join('');
+    }
+
+    $('login-form').onsubmit = async (e) => {
+      e.preventDefault();
+      $('login-error').classList.add('hidden');
+      try {
+        const res = await api('/auth/login', {
+          method: 'POST',
+          body: { email: $('email').value, password: $('password').value },
+        });
+        state.token = res.accessToken;
+        $('login-panel').classList.add('hidden');
+        $('list-panel').classList.remove('hidden');
+        await loadAssignments();
+      } catch (err) {
+        $('login-error').textContent = err.message;
+        $('login-error').classList.remove('hidden');
+      }
+    };
+
+    $('close-viewer-btn').onclick = async () => {
+      const sid = state.sessionId;
+      wipeViewerContent();
+      if (sid) {
+        try { await api(`/viewer-sessions/${sid}/close`, { method: 'POST', body: {} }); } catch {}
+      }
+    };
+
+    $('logout-btn').onclick = () => {
+      state.token = '';
+      $('list-panel').classList.add('hidden');
+      $('login-panel').classList.remove('hidden');
+    };
+
+    window.protectedViewer.getApiBase().then((base) => { state.apiBase = base; });
+  </script>
+</body>
+</html>

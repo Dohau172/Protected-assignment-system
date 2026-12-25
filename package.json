@@ -1,0 +1,16 @@
+{
+  "name": "protected-assignment-system",
+  "version": "1.6.0",
+  "private": true,
+  "description": "Hệ thống giao và nộp bài tập trực tuyến bảo vệ nội dung (URD/SRS/API v1.6 - Web Portal & Windows Desktop)",
+  "type": "module",
+  "scripts": {
+    "start": "node backend/src/server.js",
+    "dev": "node --watch backend/src/server.js",
+    "seed": "node backend/src/seed.js",
+    "test": "node --test tests/acceptance.test.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
