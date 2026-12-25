@@ -1,5 +1,6 @@
 import { getDb, seedDatabase } from './db.js';
 
-const db = getDb();
-const seeded = seedDatabase(db);
-console.log(seeded ? 'Đã khởi tạo dữ liệu demo thành công.' : 'CSDL đã có dữ liệu, bỏ qua bước seed.');
+const db = await getDb();
+const seeded = await seedDatabase(db);
+console.log(seeded ? `Đã khởi tạo dữ liệu demo thành công (${db.dialect}).` : `CSDL đã có dữ liệu (${db.dialect}), bỏ qua bước seed.`);
+await db.close();

@@ -57,83 +57,94 @@ function formatAssignment(row, extra = {}) {
 
 export function registerAssignmentRoutes(router, db) {
   // GET /api/v1/assignments
-  router.get('/api/v1/assignments', ({ req, res, query }) => {
-    const user = requireAuth(req, db);
+  router.get('/api/v1/assignments', async ({ req, res, query }) => {
+    const user = await requireAuth(req, db);
     const classIdFilter = query.get('classId');
     let rows = [];
 
     if (user.role === 'Admin') {
-      rows = db.prepare(`
-        SELECT a.*, c.code AS classCode, c.name AS className
-        FROM assignments a
-        INNER JOIN classes c ON c.id = a.classId
-        ${classIdFilter ? 'WHERE a.classId = ?' : ''}
-        ORDER BY a.createdAt DESC
-      `).all(...(classIdFilter ? [classIdFilter] : []));
+      rows = await db.all(
+        `SELECT a.*, c.code AS classCode, c.name AS className
+         FROM assignments a
+         INNER JOIN classes c ON c.id = a.classId
+         ${classIdFilter ? 'WHERE a.classId = ?' : ''}
+         ORDER BY a.createdAt DESC`,
+        classIdFilter ? [classIdFilter] : []
+      );
     } else if (user.role === 'Lecturer') {
-      rows = db.prepare(`
-        SELECT DISTINCT a.*, c.code AS classCode, c.name AS className
-        FROM assignments a
-        INNER JOIN classes c ON c.id = a.classId
-        LEFT JOIN class_members cm ON cm.classId = c.id AND cm.userId = ? AND cm.memberRole = 'Lecturer'
-        WHERE (c.lecturerId = ? OR cm.userId IS NOT NULL)
-        ${classIdFilter ? 'AND a.classId = ?' : ''}
-        ORDER BY a.createdAt DESC
-      `).all(...(classIdFilter ? [user.id, user.id, classIdFilter] : [user.id, user.id]));
+      rows = await db.all(
+        `SELECT DISTINCT a.*, c.code AS classCode, c.name AS className
+         FROM assignments a
+         INNER JOIN classes c ON c.id = a.classId
+         LEFT JOIN class_members cm ON cm.classId = c.id AND cm.userId = ? AND cm.memberRole = 'Lecturer'
+         WHERE (c.lecturerId = ? OR cm.userId IS NOT NULL)
+         ${classIdFilter ? 'AND a.classId = ?' : ''}
+         ORDER BY a.createdAt DESC`,
+        classIdFilter ? [user.id, user.id, classIdFilter] : [user.id, user.id]
+      );
     } else {
-      rows = db.prepare(`
-        SELECT a.*, c.code AS classCode, c.name AS className
-        FROM assignments a
-        INNER JOIN classes c ON c.id = a.classId
-        INNER JOIN class_members cm ON cm.classId = c.id AND cm.userId = ? AND cm.memberRole = 'Student'
-        WHERE a.status = 'PUBLISHED'
-        ${classIdFilter ? 'AND a.classId = ?' : ''}
-        ORDER BY a.dueAt ASC
-      `).all(...(classIdFilter ? [user.id, classIdFilter] : [user.id]));
+      rows = await db.all(
+        `SELECT a.*, c.code AS classCode, c.name AS className
+         FROM assignments a
+         INNER JOIN classes c ON c.id = a.classId
+         INNER JOIN class_members cm ON cm.classId = c.id AND cm.userId = ? AND cm.memberRole = 'Student'
+         WHERE a.status = 'PUBLISHED'
+         ${classIdFilter ? 'AND a.classId = ?' : ''}
+         ORDER BY a.dueAt ASC`,
+        classIdFilter ? [user.id, classIdFilter] : [user.id]
+      );
     }
 
-    const items = rows.map((row) => {
+    const items = [];
+    for (const row of rows) {
       if (user.role === 'Student') {
-        const effective = getEffectiveDueAt(db, row, user.id);
-        const subCount = db
-          .prepare('SELECT COUNT(*) AS cnt FROM submissions WHERE assignmentId = ? AND userId = ?')
-          .get(row.id, user.id).cnt;
-        const latestPub = db
-          .prepare(
-            "SELECT gradeScore, gradeFeedback, publishedAt FROM submissions WHERE assignmentId = ? AND userId = ? AND gradeStatus = 'PUBLISHED' ORDER BY version DESC LIMIT 1"
-          )
-          .get(row.id, user.id);
-        return formatAssignment(row, {
-          effectiveDueAt: effective.dueAtIso,
-          extraMinutes: effective.extraMinutes,
-          submissionCount: subCount,
-          publishedGrade: latestPub || null,
-        });
+        const effective = await getEffectiveDueAt(db, row, user.id);
+        const sc = await db.get(
+          'SELECT COUNT(*) AS cnt FROM submissions WHERE assignmentId = ? AND userId = ?',
+          [row.id, user.id]
+        );
+        const latestPub = await db.get(
+          `SELECT gradeScore, gradeFeedback, publishedAt
+           FROM submissions
+           WHERE assignmentId = ? AND userId = ? AND gradeStatus = 'PUBLISHED'
+           ORDER BY version DESC LIMIT 1`,
+          [row.id, user.id]
+        );
+        items.push(
+          formatAssignment(row, {
+            effectiveDueAt: effective.dueAtIso,
+            extraMinutes: effective.extraMinutes,
+            submissionCount: Number(sc?.cnt || 0),
+            publishedGrade: latestPub || null,
+          })
+        );
+      } else {
+        items.push(formatAssignment(row));
       }
-      return formatAssignment(row);
-    });
+    }
 
     sendJson(res, 200, { items });
   });
 
   // GET /api/v1/assignments/:id
-  router.get('/api/v1/assignments/:id', ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const row = db.prepare(`
-      SELECT a.*, c.code AS classCode, c.name AS className
-      FROM assignments a
-      INNER JOIN classes c ON c.id = a.classId
-      WHERE a.id = ?
-    `).get(params.id);
+  router.get('/api/v1/assignments/:id', async ({ req, res, params, requestId }) => {
+    const user = await requireAuth(req, db);
+    const row = await db.get(
+      `SELECT a.*, c.code AS classCode, c.name AS className
+       FROM assignments a
+       INNER JOIN classes c ON c.id = a.classId
+       WHERE a.id = ?`,
+      [params.id]
+    );
     if (!row) throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập.');
 
     const allowed =
       user.role === 'Admin' ||
-      (user.role === 'Lecturer' && isLecturerOfClass(db, user.id, row.classId)) ||
-      (user.role === 'Student' && row.status === 'PUBLISHED' && isStudentInClass(db, user.id, row.classId));
+      (user.role === 'Lecturer' && (await isLecturerOfClass(db, user.id, row.classId))) ||
+      (user.role === 'Student' && row.status === 'PUBLISHED' && (await isStudentInClass(db, user.id, row.classId)));
 
     if (!allowed) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
         actorId: user.id,
         role: user.role,
@@ -146,14 +157,14 @@ export function registerAssignmentRoutes(router, db) {
       throw new ApiError(403, 'FORBIDDEN', 'Bạn không có quyền truy cập bài tập này.');
     }
 
-    const extra = user.role === 'Student' ? { effectiveDueAt: getEffectiveDueAt(db, row, user.id).dueAtIso } : {};
+    const extra = user.role === 'Student' ? { effectiveDueAt: (await getEffectiveDueAt(db, row, user.id)).dueAtIso } : {};
     sendJson(res, 200, formatAssignment(row, extra));
   });
 
   // POST /api/v1/assignments (FR-ASG-01)
   router.post('/api/v1/assignments', async ({ req, res, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Lecturer'], db, { resource: 'assignments', requestId });
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Lecturer'], db, { resource: 'assignments', requestId });
 
     const body = await readJsonBody(req);
     const classId = String(body.classId || '').trim();
@@ -163,8 +174,8 @@ export function registerAssignmentRoutes(router, db) {
     if (!classId || !title) {
       throw new ApiError(400, 'VALIDATION_ERROR', 'Cần nhập classId và title.');
     }
-    if (!isLecturerOfClass(db, user.id, classId)) {
-      writeAuditLog(db, {
+    if (!(await isLecturerOfClass(db, user.id, classId))) {
+      await writeAuditLog(db, {
         event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
         actorId: user.id,
         role: user.role,
@@ -177,7 +188,6 @@ export function registerAssignmentRoutes(router, db) {
       throw new ApiError(403, 'FORBIDDEN', 'Bạn không phụ trách lớp học này.');
     }
 
-    // Khóa dải giá trị maxTakeovers: 0–5, mặc định 2
     const maxTakeoversRaw =
       body.maxTakeovers !== undefined ? Number(body.maxTakeovers) : CONFIG.MAX_TAKEOVERS_DEFAULT;
     if (!Number.isInteger(maxTakeoversRaw) || maxTakeoversRaw < CONFIG.MAX_TAKEOVERS_MIN || maxTakeoversRaw > CONFIG.MAX_TAKEOVERS_MAX) {
@@ -206,19 +216,20 @@ export function registerAssignmentRoutes(router, db) {
     const code = String(body.code || `BT-${id.slice(-4).toUpperCase()}`).trim();
     const iso = now.toISOString();
 
-    db.prepare(`
-      INSERT INTO assignments (
+    await db.run(
+      `INSERT INTO assignments (
         id, classId, code, title, description, createdBy, opensAt, dueAt,
         protectionRequired, maxTakeovers, allowResubmit, maxAttempts, latePolicy,
         status, conversionStatus, createdAt, updatedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 'PENDING', ?, ?)
-    `).run(
-      id, classId, code, title, description, user.id, opensAt, dueAt,
-      protectionRequired ? 1 : 0, maxTakeoversRaw, allowResubmit ? 1 : 0, maxAttempts, latePolicy,
-      iso, iso
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 'PENDING', ?, ?)`,
+      [
+        id, classId, code, title, description, user.id, opensAt, dueAt,
+        protectionRequired ? 1 : 0, maxTakeoversRaw, allowResubmit ? 1 : 0, maxAttempts, latePolicy,
+        iso, iso,
+      ]
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'ASSIGNMENT_CREATED',
       actorId: user.id,
       role: user.role,
@@ -230,17 +241,17 @@ export function registerAssignmentRoutes(router, db) {
       requestId,
     });
 
-    const created = db.prepare('SELECT * FROM assignments WHERE id = ?').get(id);
+    const created = await db.get('SELECT * FROM assignments WHERE id = ?', [id]);
     sendJson(res, 201, formatAssignment(created));
   });
 
-  // POST /api/v1/assignments/:id/source (FR-ASG-02: upload PDF/DOCX <=20MB, chặn ZIP, giữ DOCX gốc & convert)
+  // POST /api/v1/assignments/:id/source
   router.post('/api/v1/assignments/:id/source', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(params.id);
+    const user = await requireAuth(req, db);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [params.id]);
     if (!asg) throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập.');
-    if (user.role !== 'Lecturer' || !isLecturerOfClass(db, user.id, asg.classId)) {
-      writeAuditLog(db, {
+    if (user.role !== 'Lecturer' || !(await isLecturerOfClass(db, user.id, asg.classId))) {
+      await writeAuditLog(db, {
         event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
         actorId: user.id,
         role: user.role,
@@ -266,11 +277,9 @@ export function registerAssignmentRoutes(router, db) {
       throw new ApiError(413, 'FILE_LIMIT_EXCEEDED', 'Dung lượng file đề vượt quá giới hạn 20 MB.');
     }
 
-    // Lưu file gốc nguyên vẹn (giữ nguyên DOCX gốc)
     const originalStorageKey = `assignments/${asg.id}_original${ext}`;
     saveBuffer(originalStorageKey, buffer);
 
-    // Chuyển đổi sang PDF để xem trước
     const previewStorageKey = `assignments/${asg.id}_preview.pdf`;
     const previewFullPath = resolveStoragePath(previewStorageKey);
     const conversion = await convertSourceToPdf({
@@ -281,25 +290,26 @@ export function registerAssignmentRoutes(router, db) {
     });
 
     const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE assignments
-      SET originalFileName = ?, originalStorageKey = ?, originalMimeType = ?,
-          previewStorageKey = ?, conversionStatus = ?, conversionMessage = ?,
-          conversionWarnings = ?, previewConfirmedAt = NULL, updatedAt = ?
-      WHERE id = ?
-    `).run(
-      fileName,
-      originalStorageKey,
-      mimeFromExt(ext),
-      conversion.status === 'FAILED' ? null : previewStorageKey,
-      conversion.status,
-      conversion.message,
-      JSON.stringify(conversion.warnings || []),
-      now,
-      asg.id
+    await db.run(
+      `UPDATE assignments
+       SET originalFileName = ?, originalStorageKey = ?, originalMimeType = ?,
+           previewStorageKey = ?, conversionStatus = ?, conversionMessage = ?,
+           conversionWarnings = ?, previewConfirmedAt = NULL, updatedAt = ?
+       WHERE id = ?`,
+      [
+        fileName,
+        originalStorageKey,
+        mimeFromExt(ext),
+        conversion.status === 'FAILED' ? null : previewStorageKey,
+        conversion.status,
+        conversion.message,
+        JSON.stringify(conversion.warnings || []),
+        now,
+        asg.id,
+      ]
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'DOCX_CONVERSION',
       actorId: user.id,
       role: user.role,
@@ -328,11 +338,11 @@ export function registerAssignmentRoutes(router, db) {
   });
 
   // GET /api/v1/assignments/:id/conversion-status
-  router.get('/api/v1/assignments/:id/conversion-status', ({ req, res, params }) => {
-    const user = requireAuth(req, db);
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(params.id);
+  router.get('/api/v1/assignments/:id/conversion-status', async ({ req, res, params }) => {
+    const user = await requireAuth(req, db);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [params.id]);
     if (!asg) throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập.');
-    if (user.role !== 'Lecturer' || !isLecturerOfClass(db, user.id, asg.classId)) {
+    if (user.role !== 'Lecturer' || !(await isLecturerOfClass(db, user.id, asg.classId))) {
       throw new ApiError(403, 'FORBIDDEN', 'Chỉ giảng viên phụ trách mới được xem trạng thái chuyển đổi.');
     }
 
@@ -347,26 +357,25 @@ export function registerAssignmentRoutes(router, db) {
     });
   });
 
-  // GET /api/v1/assignments/:id/preview (FR-ASG-03: bắt buộc xem trước trước khi phát hành)
-  router.get('/api/v1/assignments/:id/preview', ({ req, res, params, query }) => {
-    const user = requireAuth(req, db);
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(params.id);
+  // GET /api/v1/assignments/:id/preview
+  router.get('/api/v1/assignments/:id/preview', async ({ req, res, params, query }) => {
+    const user = await requireAuth(req, db);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [params.id]);
     if (!asg) throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập.');
-    if (user.role !== 'Lecturer' || !isLecturerOfClass(db, user.id, asg.classId)) {
+    if (user.role !== 'Lecturer' || !(await isLecturerOfClass(db, user.id, asg.classId))) {
       throw new ApiError(403, 'FORBIDDEN', 'Chỉ giảng viên phụ trách mới được xem trước đề bài.');
     }
     if (asg.conversionStatus === 'FAILED' || !asg.previewStorageKey) {
       throw new ApiError(409, 'CONVERSION_FAILED', 'Không có bản PDF xem trước do chuyển đổi thất bại. Vui lòng tải bản PDF thay thế.');
     }
 
-    // Xác nhận preview khi GV mở preview hoặc truyền ?confirm=true
     if (query.get('confirm') !== 'false') {
       const now = new Date().toISOString();
-      db.prepare('UPDATE assignments SET previewConfirmedAt = ?, updatedAt = ? WHERE id = ?').run(
+      await db.run('UPDATE assignments SET previewConfirmedAt = ?, updatedAt = ? WHERE id = ?', [
         now,
         now,
-        asg.id
-      );
+        asg.id,
+      ]);
     }
 
     const pdfBuf = readBuffer(asg.previewStorageKey);
@@ -379,13 +388,13 @@ export function registerAssignmentRoutes(router, db) {
     res.end(pdfBuf);
   });
 
-  // POST /api/v1/assignments/:id/publish (FR-ASG-03: chặn 409 CONVERSION_FAILED nếu lỗi hoặc chưa xác nhận preview)
-  router.post('/api/v1/assignments/:id/publish', ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(params.id);
+  // POST /api/v1/assignments/:id/publish
+  router.post('/api/v1/assignments/:id/publish', async ({ req, res, params, requestId }) => {
+    const user = await requireAuth(req, db);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [params.id]);
     if (!asg) throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập.');
-    if (user.role !== 'Lecturer' || !isLecturerOfClass(db, user.id, asg.classId)) {
-      writeAuditLog(db, {
+    if (user.role !== 'Lecturer' || !(await isLecturerOfClass(db, user.id, asg.classId))) {
+      await writeAuditLog(db, {
         event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
         actorId: user.id,
         role: user.role,
@@ -417,13 +426,13 @@ export function registerAssignmentRoutes(router, db) {
     }
 
     const now = new Date().toISOString();
-    db.prepare("UPDATE assignments SET status = 'PUBLISHED', publishedAt = ?, updatedAt = ? WHERE id = ?").run(
+    await db.run("UPDATE assignments SET status = 'PUBLISHED', publishedAt = ?, updatedAt = ? WHERE id = ?", [
       now,
       now,
-      asg.id
-    );
+      asg.id,
+    ]);
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'ASSIGNMENT_PUBLISHED',
       actorId: user.id,
       role: user.role,
@@ -434,7 +443,7 @@ export function registerAssignmentRoutes(router, db) {
       requestId,
     });
 
-    const updated = db.prepare('SELECT * FROM assignments WHERE id = ?').get(asg.id);
+    const updated = await db.get('SELECT * FROM assignments WHERE id = ?', [asg.id]);
     sendJson(res, 200, formatAssignment(updated));
   });
 }

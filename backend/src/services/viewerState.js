@@ -13,7 +13,7 @@ export function computeStateFromGap(gapSeconds) {
   return 'INTERRUPTED';
 }
 
-export function evaluateSessionTimeout(db, session, nowMs = Date.now(), requestId = '') {
+export async function evaluateSessionTimeout(db, session, nowMs = Date.now(), requestId = '') {
   if (
     !session ||
     session.state === 'CLOSED' ||
@@ -30,10 +30,10 @@ export function evaluateSessionTimeout(db, session, nowMs = Date.now(), requestI
   if (nextState !== session.state && !(session.state === 'NEEDS_REVIEW' && nextState === 'INTERRUPTED')) {
     const storedState = nextState === 'INTERRUPTED' ? 'NEEDS_REVIEW' : nextState;
     const prevState = session.state;
-    db.prepare('UPDATE viewer_sessions SET state = ? WHERE id = ?').run(storedState, session.id);
+    await db.run('UPDATE viewer_sessions SET state = ? WHERE id = ?', [storedState, session.id]);
 
-    const assignment = db.prepare('SELECT classId FROM assignments WHERE id = ?').get(session.assignmentId);
-    writeAuditLog(db, {
+    const assignment = await db.get('SELECT classId FROM assignments WHERE id = ?', [session.assignmentId]);
+    await writeAuditLog(db, {
       event: 'SESSION_STATE_CHANGED',
       actorId: session.userId,
       role: 'Student',
@@ -61,33 +61,30 @@ export function evaluateSessionTimeout(db, session, nowMs = Date.now(), requestI
 /**
  * Quét định kỳ tất cả các phiên đang mở để cập nhật RECONNECTING / NEEDS_REVIEW.
  */
-export function sweepExpiredViewerSessions(db, nowMs = Date.now()) {
-  const activeRows = db
-    .prepare(
-      `SELECT * FROM viewer_sessions
-       WHERE state IN ('ACTIVE', 'RECONNECTING')`
-    )
-    .all();
+export async function sweepExpiredViewerSessions(db, nowMs = Date.now()) {
+  const activeRows = await db.all(
+    `SELECT * FROM viewer_sessions
+     WHERE state IN ('ACTIVE', 'RECONNECTING')`
+  );
 
   for (const row of activeRows) {
-    evaluateSessionTimeout(db, row, nowMs);
+    await evaluateSessionTimeout(db, row, nowMs);
   }
 }
 
 /**
  * Tự động hết hạn các ngoại lệ đã APPLIED nhưng quá expiresAt (FR-EXC-05).
  */
-export function sweepExpiredExceptions(db, nowIso = new Date().toISOString()) {
-  const rows = db
-    .prepare(
-      `SELECT * FROM exceptions
-       WHERE status = 'APPLIED' AND expiresAt IS NOT NULL AND expiresAt <= ?`
-    )
-    .all(nowIso);
+export async function sweepExpiredExceptions(db, nowIso = new Date().toISOString()) {
+  const rows = await db.all(
+    `SELECT * FROM exceptions
+     WHERE status = 'APPLIED' AND expiresAt IS NOT NULL AND expiresAt <= ?`,
+    [nowIso]
+  );
 
   for (const exc of rows) {
-    db.prepare("UPDATE exceptions SET status = 'EXPIRED', updatedAt = ? WHERE id = ?").run(nowIso, exc.id);
-    writeAuditLog(db, {
+    await db.run("UPDATE exceptions SET status = 'EXPIRED', updatedAt = ? WHERE id = ?", [nowIso, exc.id]);
+    await writeAuditLog(db, {
       event: 'EXCEPTION_EXPIRED',
       actorId: 'system',
       role: 'System',

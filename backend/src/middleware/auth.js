@@ -30,7 +30,7 @@ export function hasSubPermission(user, perm) {
 /**
  * Xác thực Bearer JWT token trên header Authorization.
  */
-export function requireAuth(req, db) {
+export async function requireAuth(req, db) {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
     throw new ApiError(401, 'UNAUTHORIZED', 'Thiếu hoặc sai định dạng Bearer token.');
@@ -40,17 +40,17 @@ export function requireAuth(req, db) {
   if (!payload || !payload.sub) {
     throw new ApiError(401, 'UNAUTHORIZED', 'Token không hợp lệ hoặc đã hết hạn.');
   }
-  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(payload.sub);
+  const row = await db.get('SELECT * FROM users WHERE id = ?', [payload.sub]);
   if (!row || !row.isActive) {
     throw new ApiError(401, 'UNAUTHORIZED', 'Tài khoản không tồn tại hoặc đã bị khóa.');
   }
   return formatUserPublic(row);
 }
 
-export function requireRole(user, allowedRoles, db, context = {}) {
+export async function requireRole(user, allowedRoles, db, context = {}) {
   if (!allowedRoles.includes(user.role)) {
     if (db) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
         actorId: user.id,
         role: user.role,
@@ -66,38 +66,38 @@ export function requireRole(user, allowedRoles, db, context = {}) {
   }
 }
 
-export function isLecturerOfClass(db, userId, classId) {
-  const cls = db.prepare('SELECT lecturerId FROM classes WHERE id = ?').get(classId);
+export async function isLecturerOfClass(db, userId, classId) {
+  const cls = await db.get('SELECT lecturerId FROM classes WHERE id = ?', [classId]);
   if (!cls) return false;
   if (cls.lecturerId === userId) return true;
-  const mem = db
-    .prepare("SELECT 1 FROM class_members WHERE classId = ? AND userId = ? AND memberRole = 'Lecturer'")
-    .get(classId, userId);
+  const mem = await db.get(
+    "SELECT 1 AS ok FROM class_members WHERE classId = ? AND userId = ? AND memberRole = 'Lecturer'",
+    [classId, userId]
+  );
   return Boolean(mem);
 }
 
-export function isStudentInClass(db, userId, classId) {
-  const mem = db
-    .prepare("SELECT 1 FROM class_members WHERE classId = ? AND userId = ? AND memberRole = 'Student'")
-    .get(classId, userId);
+export async function isStudentInClass(db, userId, classId) {
+  const mem = await db.get(
+    "SELECT 1 AS ok FROM class_members WHERE classId = ? AND userId = ? AND memberRole = 'Student'",
+    [classId, userId]
+  );
   return Boolean(mem);
 }
 
 /**
  * Kiểm tra quyền Break-glass (Just-in-Time) còn hiệu lực cho Admin (FR-ADMIN-01).
  */
-export function findActiveBreakGlassGrant(db, adminUserId, { classId = null, assignmentId = null, submissionId = null } = {}) {
+export async function findActiveBreakGlassGrant(db, adminUserId, { classId = null, assignmentId = null, submissionId = null } = {}) {
   const nowIso = new Date().toISOString();
-  const grants = db
-    .prepare(
-      `SELECT * FROM academic_access_requests
-       WHERE requesterId = ? AND status = 'APPROVED' AND expiresAt > ?
-       ORDER BY expiresAt DESC`
-    )
-    .all(adminUserId, nowIso);
+  const grants = await db.all(
+    `SELECT * FROM academic_access_requests
+     WHERE requesterId = ? AND status = 'APPROVED' AND expiresAt > ?
+     ORDER BY expiresAt DESC`,
+    [adminUserId, nowIso]
+  );
 
   for (const g of grants) {
-    // Nếu grant không giới hạn scope cụ thể thì có hiệu lực cho phạm vi học vụ chung trong 24h
     if (!g.targetClassId && !g.targetAssignmentId && !g.targetSubmissionId) return g;
     if (submissionId && g.targetSubmissionId === submissionId) return g;
     if (assignmentId && g.targetAssignmentId === assignmentId) return g;
@@ -109,16 +109,15 @@ export function findActiveBreakGlassGrant(db, adminUserId, { classId = null, ass
 /**
  * Tính thời hạn nộp hiệu lực cho sinh viên (cộng thêm extraMinutes từ ngoại lệ đã APPLIED còn hạn).
  */
-export function getEffectiveDueAt(db, assignment, studentId) {
+export async function getEffectiveDueAt(db, assignment, studentId) {
   const nowIso = new Date().toISOString();
-  const rows = db
-    .prepare(
-      `SELECT requestedExtraMinutes, scope FROM exceptions
-       WHERE assignmentId = ? AND studentId = ? AND status = 'APPLIED'
-         AND (expiresAt IS NULL OR expiresAt > ?)
-         AND scope IN ('EXTEND_DEADLINE', 'REOPEN_ASSIGNMENT')`
-    )
-    .all(assignment.id, studentId, nowIso);
+  const rows = await db.all(
+    `SELECT requestedExtraMinutes, scope FROM exceptions
+     WHERE assignmentId = ? AND studentId = ? AND status = 'APPLIED'
+       AND (expiresAt IS NULL OR expiresAt > ?)
+       AND scope IN ('EXTEND_DEADLINE', 'REOPEN_ASSIGNMENT')`,
+    [assignment.id, studentId, nowIso]
+  );
 
   const extraMinutes = rows.reduce((sum, r) => sum + Number(r.requestedExtraMinutes || 0), 0);
   const baseMs = new Date(assignment.dueAt).getTime();
@@ -129,15 +128,14 @@ export function getEffectiveDueAt(db, assignment, studentId) {
   };
 }
 
-export function hasWaiveEnvException(db, assignmentId, studentId) {
+export async function hasWaiveEnvException(db, assignmentId, studentId) {
   const nowIso = new Date().toISOString();
-  const row = db
-    .prepare(
-      `SELECT id FROM exceptions
-       WHERE assignmentId = ? AND studentId = ? AND status = 'APPLIED'
-         AND scope = 'WAIVE_ENV_BLOCK'
-         AND (expiresAt IS NULL OR expiresAt > ?)`
-    )
-    .get(assignmentId, studentId, nowIso);
+  const row = await db.get(
+    `SELECT id FROM exceptions
+     WHERE assignmentId = ? AND studentId = ? AND status = 'APPLIED'
+       AND scope = 'WAIVE_ENV_BLOCK'
+       AND (expiresAt IS NULL OR expiresAt > ?)`,
+    [assignmentId, studentId, nowIso]
+  );
   return Boolean(row);
 }

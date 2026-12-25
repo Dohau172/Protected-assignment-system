@@ -96,7 +96,7 @@ export function mimeFromExt(ext) {
  * Trả về CLEAN sau vài trăm ms (hoặc INFECTED nếu chứa chuỗi test EICAR).
  */
 export function enqueueMalwareScan(db, submissionId, filesMeta) {
-  const timer = setTimeout(() => {
+  const timer = setTimeout(async () => {
     try {
       let infected = false;
       for (const f of filesMeta) {
@@ -109,10 +109,10 @@ export function enqueueMalwareScan(db, submissionId, filesMeta) {
           break;
         }
       }
-      db.prepare('UPDATE submissions SET malwareScanStatus = ? WHERE id = ?').run(
+      await db.run('UPDATE submissions SET malwareScanStatus = ? WHERE id = ?', [
         infected ? 'INFECTED' : 'CLEAN',
-        submissionId
-      );
+        submissionId,
+      ]);
     } catch {
       // Giữ trạng thái PENDING nếu DB đã đóng trong quá trình test thoát nhanh
     }

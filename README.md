@@ -185,13 +185,13 @@ npm start
 
 ### Lưu ý quan trọng khi chạy trên Render
 
-1. **Dữ liệu sẽ bị reset trên gói Free (Ephemeral Filesystem):**
-   - Gói Free của Render **không lưu ổ cứng lâu dài**: mỗi lần server ngủ dậy/redeploy/restart, file `app.sqlite` và file upload trong `backend/data/storage/` sẽ tạo lại từ seed ban đầu.
-   - **Cách giữ dữ liệu bền vững cho POC:** nâng lên gói có **Persistent Disk** trên Render, mount tại `/var/data`, rồi thêm 3 biến môi trường:
-     - `DATA_DIR` = `/var/data`
-     - `DB_PATH` = `/var/data/app.sqlite`
-     - `STORAGE_DIR` = `/var/data/storage`
-   - **Khi lên Production thật:** chuyển sang PostgreSQL (Render Postgres / Supabase / Neon) và Object Storage (S3 / Cloudflare R2 / MinIO).
+1. **Kết nối Render PostgreSQL (đã hỗ trợ sẵn trong code):**
+   - Backend tự động dùng **PostgreSQL** (`pg`) khi có biến môi trường `DATABASE_URL`; nếu không có (chạy local/test) sẽ dùng **`node:sqlite`**.
+   - Vào trang DB trên Render (`protected-assignment-db`) → copy **Internal Database URL**.
+   - Vào Web Service `protected-assignment-system` → **Environment** → thêm biến **`DATABASE_URL`** = dán **Internal Database URL** → **Save, rebuild, and deploy**.
+   - Kiểm tra `https://<url-cua-ban>/api/v1/health` → trả về `{"status":"ok","version":"1.6.0","db":"postgres"}`.
+   - **Xem bảng & dữ liệu trực tiếp:** copy **External Database URL** rồi dán vào **DBeaver / pgAdmin / TablePlus** (hoặc chạy `PSQL Command` trên máy có `psql`) — tất cả bảng và dữ liệu demo đã được tự động tạo khi server khởi động!
+   - *(Lưu ý: gói Free Postgres trên Render chỉ giữ được 30 ngày; khi dùng lâu dài cần nâng gói hoặc backup định kỳ. File upload PDF/ảnh nộp bài vẫn nằm trên ổ đĩa tạm của gói Free — khi lên Production hãy chuyển `storage.js` sang S3 / Cloudflare R2 / MinIO.)*
 2. **Cold start ở gói Free:** Dịch vụ Free tự tạm nghỉ sau ~15 phút không có truy cập; request đầu tiên sau khi ngủ có thể mất 30–50 giây để khởi động lại.
 3. **Chuyển đổi DOCX → PDF:** Runtime Node mặc định trên Render không cài sẵn LibreOffice (`soffice`), nên hệ thống tự dùng chế độ fallback POC và gắn nhãn `WARNING` (đúng nguyên tắc `FR-ASG-03` bắt buộc giảng viên xem trước). Nếu cần convert DOCX đầy đủ trên Render, cần chuyển sang deploy bằng `Dockerfile` có cài `libreoffice`.
 4. **Đổi `JWT_SECRET` & mật khẩu demo:** Trước khi cho người dùng thật truy cập, nhớ đổi `JWT_SECRET` ngẫu nhiên và thay mật khẩu demo trong `db.js` hoặc tạo tài khoản mới qua Admin.

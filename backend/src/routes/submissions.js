@@ -21,25 +21,26 @@ import {
 import { generateSimplePdf } from '../utils/pdf.js';
 
 export function registerSubmissionRoutes(router, db) {
-  // POST /api/v1/assignments/:id/submissions/presign (NFR-PERF-03, FR-SUB-01)
+  // POST /api/v1/assignments/:id/submissions/presign
   router.post('/api/v1/assignments/:id/submissions/presign', async ({ req, res, params }) => {
-    const user = requireAuth(req, db);
+    const user = await requireAuth(req, db);
     if (user.role !== 'Student') {
       throw new ApiError(403, 'FORBIDDEN', 'Chỉ sinh viên mới được phép nộp bài.');
     }
 
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(params.id);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [params.id]);
     if (!asg || asg.status !== 'PUBLISHED') {
       throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập đã phát hành.');
     }
-    if (!isStudentInClass(db, user.id, asg.classId)) {
+    if (!(await isStudentInClass(db, user.id, asg.classId))) {
       throw new ApiError(403, 'FORBIDDEN', 'Bạn không thuộc lớp học này.');
     }
 
-    // Kiểm tra số lần nộp lại
-    const existingCount = db
-      .prepare('SELECT COUNT(*) AS cnt FROM submissions WHERE assignmentId = ? AND userId = ?')
-      .get(asg.id, user.id).cnt;
+    const cntRow = await db.get(
+      'SELECT COUNT(*) AS cnt FROM submissions WHERE assignmentId = ? AND userId = ?',
+      [asg.id, user.id]
+    );
+    const existingCount = Number(cntRow?.cnt || 0);
     if (existingCount > 0 && !asg.allowResubmit) {
       throw new ApiError(409, 'RESUBMIT_NOT_ALLOWED', 'Bài tập này không cho phép nộp lại.');
     }
@@ -47,9 +48,8 @@ export function registerSubmissionRoutes(router, db) {
       throw new ApiError(409, 'MAX_ATTEMPTS_REACHED', `Bạn đã đạt số lần nộp tối đa (${asg.maxAttempts}).`);
     }
 
-    // Kiểm tra hạn nộp (grace window 120s CHỈ áp dụng cho phiên đã presign TRƯỚC dueAt!)
     const nowMs = Date.now();
-    const effective = getEffectiveDueAt(db, asg, user.id);
+    const effective = await getEffectiveDueAt(db, asg, user.id);
     if (nowMs > effective.dueAtMs && asg.latePolicy === 'LOCK') {
       throw new ApiError(
         403,
@@ -119,13 +119,14 @@ export function registerSubmissionRoutes(router, db) {
     );
     const graceExpiresAt = new Date(effective.dueAtMs + CONFIG.UPLOAD_GRACE_WINDOW_SECONDS * 1000).toISOString();
 
-    db.prepare(`
-      INSERT INTO presign_sessions (
+    await db.run(
+      `INSERT INTO presign_sessions (
         id, assignmentId, userId, filesMeta, totalSizeBytes, createdAt, dueAtSnapshot, graceExpiresAt, completed
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-    `).run(
-      presignId, asg.id, user.id, JSON.stringify(filesMeta), totalSizeBytes,
-      createdAtIso, effective.dueAtIso, graceExpiresAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      [
+        presignId, asg.id, user.id, JSON.stringify(filesMeta), totalSizeBytes,
+        createdAtIso, effective.dueAtIso, graceExpiresAt,
+      ]
     );
 
     sendJson(res, 201, {
@@ -144,10 +145,10 @@ export function registerSubmissionRoutes(router, db) {
     });
   });
 
-  // PUT /api/v1/storage/upload/:token (upload trực tiếp lên Private Object Storage mô phỏng)
+  // PUT /api/v1/storage/upload/:token
   router.put('/api/v1/storage/upload/:token', async ({ req, res, params }) => {
     const token = params.token;
-    const rows = db.prepare('SELECT * FROM presign_sessions WHERE completed = 0').all();
+    const rows = await db.all('SELECT * FROM presign_sessions WHERE completed = 0');
     let matched = null;
     let filesMeta = [];
     let fileIndex = -1;
@@ -173,7 +174,6 @@ export function registerSubmissionRoutes(router, db) {
       throw new ApiError(413, 'FILE_LIMIT_EXCEEDED', 'Kích thước file vượt quá 20 MB.');
     }
 
-    // Kiểm tra chữ ký file thật (chặn ZIP giả dạng PDF/PNG/JPG)
     validateMagicBytes(buffer, fileMeta.ext);
 
     const saved = saveBuffer(fileMeta.storageKey, buffer);
@@ -189,11 +189,11 @@ export function registerSubmissionRoutes(router, db) {
       throw new ApiError(413, 'FILE_LIMIT_EXCEEDED', 'Tổng dung lượng bài nộp vượt quá 50 MB.');
     }
 
-    db.prepare('UPDATE presign_sessions SET filesMeta = ?, totalSizeBytes = ? WHERE id = ?').run(
+    await db.run('UPDATE presign_sessions SET filesMeta = ?, totalSizeBytes = ? WHERE id = ?', [
       JSON.stringify(filesMeta),
       newTotal,
-      matched.id
-    );
+      matched.id,
+    ]);
 
     sendJson(res, 200, {
       fileId: fileMeta.fileId,
@@ -203,19 +203,19 @@ export function registerSubmissionRoutes(router, db) {
     });
   });
 
-  // POST /api/v1/assignments/:id/submissions/complete (NFR-PERF-03, FR-SUB-02, FR-SUB-03)
+  // POST /api/v1/assignments/:id/submissions/complete
   router.post('/api/v1/assignments/:id/submissions/complete', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
+    const user = await requireAuth(req, db);
     if (user.role !== 'Student') {
       throw new ApiError(403, 'FORBIDDEN', 'Chỉ sinh viên mới được hoàn tất nộp bài.');
     }
 
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(params.id);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [params.id]);
     if (!asg) throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập.');
 
     const body = await readJsonBody(req);
     const presignId = String(body.presignId || '').trim();
-    const pre = db.prepare('SELECT * FROM presign_sessions WHERE id = ?').get(presignId);
+    const pre = await db.get('SELECT * FROM presign_sessions WHERE id = ?', [presignId]);
     if (!pre || pre.userId !== user.id || pre.assignmentId !== asg.id) {
       throw new ApiError(404, 'PRESIGN_NOT_FOUND', 'Không tìm thấy phiên presign hợp lệ.');
     }
@@ -238,7 +238,6 @@ export function registerSubmissionRoutes(router, db) {
     let withinGraceWindow = false;
 
     if (nowMs > dueMs) {
-      // Grace window 120s chỉ áp dụng cho phiên đã presign TRƯỚC dueAt
       if (createdMs <= dueMs && nowMs <= graceMs) {
         withinGraceWindow = true;
         isLate = false;
@@ -250,10 +249,11 @@ export function registerSubmissionRoutes(router, db) {
       }
     }
 
-    const prevVer = db
-      .prepare('SELECT MAX(version) AS maxVer FROM submissions WHERE assignmentId = ? AND userId = ?')
-      .get(asg.id, user.id).maxVer;
-    const version = Number(prevVer || 0) + 1;
+    const prevVerRow = await db.get(
+      'SELECT MAX(version) AS maxVer FROM submissions WHERE assignmentId = ? AND userId = ?',
+      [asg.id, user.id]
+    );
+    const version = Number(prevVerRow?.maxVer || 0) + 1;
     const submissionId = makeId('sub');
     const submittedAt = new Date(nowMs).toISOString();
 
@@ -267,22 +267,22 @@ export function registerSubmissionRoutes(router, db) {
       checksum: f.checksum,
     }));
 
-    db.prepare(`
-      INSERT INTO submissions (
+    await db.run(
+      `INSERT INTO submissions (
         id, assignmentId, userId, presignId, version, files, totalSizeBytes,
         isLate, lateMinutes, withinGraceWindow, malwareScanStatus, gradeStatus, submittedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'NONE', ?)
-    `).run(
-      submissionId, asg.id, user.id, pre.id, version, JSON.stringify(storedFiles),
-      pre.totalSizeBytes, isLate ? 1 : 0, lateMinutes, withinGraceWindow ? 1 : 0, submittedAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'NONE', ?)`,
+      [
+        submissionId, asg.id, user.id, pre.id, version, JSON.stringify(storedFiles),
+        pre.totalSizeBytes, isLate ? 1 : 0, lateMinutes, withinGraceWindow ? 1 : 0, submittedAt,
+      ]
     );
 
-    db.prepare('UPDATE presign_sessions SET completed = 1 WHERE id = ?').run(pre.id);
+    await db.run('UPDATE presign_sessions SET completed = 1 WHERE id = ?', [pre.id]);
 
-    // Kích hoạt quét malware bất đồng bộ
     enqueueMalwareScan(db, submissionId, storedFiles);
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'SUBMISSION_UPLOADED',
       actorId: user.id,
       role: user.role,
@@ -316,24 +316,25 @@ export function registerSubmissionRoutes(router, db) {
     });
   });
 
-  // GET /api/v1/assignments/:id/submissions (lọc theo quyền RBAC + Draft/Published + Break-glass)
-  router.get('/api/v1/assignments/:id/submissions', ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(params.id);
+  // GET /api/v1/assignments/:id/submissions
+  router.get('/api/v1/assignments/:id/submissions', async ({ req, res, params, requestId }) => {
+    const user = await requireAuth(req, db);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [params.id]);
     if (!asg) throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập.');
 
     let rows = [];
     if (user.role === 'Student') {
-      rows = db.prepare(`
-        SELECT s.*, u.fullName AS studentName, u.studentCode
-        FROM submissions s
-        INNER JOIN users u ON u.id = s.userId
-        WHERE s.assignmentId = ? AND s.userId = ?
-        ORDER BY s.version DESC
-      `).all(asg.id, user.id);
+      rows = await db.all(
+        `SELECT s.*, u.fullName AS studentName, u.studentCode
+         FROM submissions s
+         INNER JOIN users u ON u.id = s.userId
+         WHERE s.assignmentId = ? AND s.userId = ?
+         ORDER BY s.version DESC`,
+        [asg.id, user.id]
+      );
     } else if (user.role === 'Lecturer') {
-      if (!isLecturerOfClass(db, user.id, asg.classId)) {
-        writeAuditLog(db, {
+      if (!(await isLecturerOfClass(db, user.id, asg.classId))) {
+        await writeAuditLog(db, {
           event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
           actorId: user.id,
           role: user.role,
@@ -345,17 +346,18 @@ export function registerSubmissionRoutes(router, db) {
         });
         throw new ApiError(403, 'FORBIDDEN', 'Bạn không được phép xem bài nộp của lớp khác.');
       }
-      rows = db.prepare(`
-        SELECT s.*, u.fullName AS studentName, u.studentCode
-        FROM submissions s
-        INNER JOIN users u ON u.id = s.userId
-        WHERE s.assignmentId = ?
-        ORDER BY u.studentCode ASC, s.version DESC
-      `).all(asg.id);
+      rows = await db.all(
+        `SELECT s.*, u.fullName AS studentName, u.studentCode
+         FROM submissions s
+         INNER JOIN users u ON u.id = s.userId
+         WHERE s.assignmentId = ?
+         ORDER BY u.studentCode ASC, s.version DESC`,
+        [asg.id]
+      );
     } else if (user.role === 'Admin') {
-      const grant = findActiveBreakGlassGrant(db, user.id, { classId: asg.classId, assignmentId: asg.id });
+      const grant = await findActiveBreakGlassGrant(db, user.id, { classId: asg.classId, assignmentId: asg.id });
       if (!grant) {
-        writeAuditLog(db, {
+        await writeAuditLog(db, {
           event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
           actorId: user.id,
           role: user.role,
@@ -368,7 +370,7 @@ export function registerSubmissionRoutes(router, db) {
         });
         throw new ApiError(403, 'BREAK_GLASS_REQUIRED', 'Admin cần Break-glass được Admin khác phê duyệt mới được xem bài nộp.');
       }
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         event: 'ADMIN_BREAK_GLASS_ACCESSED',
         actorId: user.id,
         role: user.role,
@@ -380,17 +382,17 @@ export function registerSubmissionRoutes(router, db) {
         metadata: { accessGrantId: grant.id },
         requestId,
       });
-      rows = db.prepare(`
-        SELECT s.*, u.fullName AS studentName, u.studentCode
-        FROM submissions s
-        INNER JOIN users u ON u.id = s.userId
-        WHERE s.assignmentId = ?
-        ORDER BY u.studentCode ASC, s.version DESC
-      `).all(asg.id);
+      rows = await db.all(
+        `SELECT s.*, u.fullName AS studentName, u.studentCode
+         FROM submissions s
+         INNER JOIN users u ON u.id = s.userId
+         WHERE s.assignmentId = ?
+         ORDER BY u.studentCode ASC, s.version DESC`,
+        [asg.id]
+      );
     }
 
     const items = rows.map((r) => {
-      // FR-GRADE-02: Sinh viên CHỈ thấy điểm/nhận xét ở trạng thái PUBLISHED
       const hideGrade = user.role === 'Student' && r.gradeStatus !== 'PUBLISHED';
       return {
         id: r.id,
@@ -422,18 +424,18 @@ export function registerSubmissionRoutes(router, db) {
     sendJson(res, 200, { items });
   });
 
-  // GET /api/v1/submissions/:id/preview (GV phụ trách, Admin qua Break-glass, hoặc SV chủ bài)
-  router.get('/api/v1/submissions/:id/preview', ({ req, res, params, query, requestId }) => {
-    const user = requireAuth(req, db);
-    const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(params.id);
+  // GET /api/v1/submissions/:id/preview
+  router.get('/api/v1/submissions/:id/preview', async ({ req, res, params, query, requestId }) => {
+    const user = await requireAuth(req, db);
+    const sub = await db.get('SELECT * FROM submissions WHERE id = ?', [params.id]);
     if (!sub) throw new ApiError(404, 'SUBMISSION_NOT_FOUND', 'Không tìm thấy bài nộp.');
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(sub.assignmentId);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [sub.assignmentId]);
 
     if (user.role === 'Student' && sub.userId !== user.id) {
       throw new ApiError(403, 'FORBIDDEN', 'Bạn không có quyền xem bài nộp của sinh viên khác.');
     }
-    if (user.role === 'Lecturer' && !isLecturerOfClass(db, user.id, asg.classId)) {
-      writeAuditLog(db, {
+    if (user.role === 'Lecturer' && !(await isLecturerOfClass(db, user.id, asg.classId))) {
+      await writeAuditLog(db, {
         event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
         actorId: user.id,
         role: user.role,
@@ -446,7 +448,7 @@ export function registerSubmissionRoutes(router, db) {
       throw new ApiError(403, 'FORBIDDEN', 'Không có quyền xem bài nộp lớp khác.');
     }
     if (user.role === 'Admin') {
-      const grant = findActiveBreakGlassGrant(db, user.id, {
+      const grant = await findActiveBreakGlassGrant(db, user.id, {
         classId: asg.classId,
         assignmentId: asg.id,
         submissionId: sub.id,
@@ -454,7 +456,7 @@ export function registerSubmissionRoutes(router, db) {
       if (!grant) {
         throw new ApiError(403, 'BREAK_GLASS_REQUIRED', 'Admin cần quyền Break-glass để xem bài nộp.');
       }
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         event: 'ADMIN_BREAK_GLASS_ACCESSED',
         actorId: user.id,
         role: user.role,
@@ -476,7 +478,6 @@ export function registerSubmissionRoutes(router, db) {
     let buffer;
     let contentType = targetFile.mimeType;
     if (targetFile.ext === '.docx') {
-      // Xem DOCX qua bản PDF chuyển đổi (FR-GRADE-01)
       buffer = generateSimplePdf({
         title: `PREVIEW BAI NOP DOCX: ${targetFile.fileName}`,
         subtitle: `Submission ID: ${sub.id} | Version ${sub.version}`,
@@ -501,22 +502,22 @@ export function registerSubmissionRoutes(router, db) {
     res.end(buffer);
   });
 
-  // GET /api/v1/submissions/:id/download-original (SV: không; GV phụ trách / Admin qua Break-glass)
-  router.get('/api/v1/submissions/:id/download-original', ({ req, res, params, query, requestId }) => {
-    const user = requireAuth(req, db);
-    const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(params.id);
+  // GET /api/v1/submissions/:id/download-original
+  router.get('/api/v1/submissions/:id/download-original', async ({ req, res, params, query, requestId }) => {
+    const user = await requireAuth(req, db);
+    const sub = await db.get('SELECT * FROM submissions WHERE id = ?', [params.id]);
     if (!sub) throw new ApiError(404, 'SUBMISSION_NOT_FOUND', 'Không tìm thấy bài nộp.');
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(sub.assignmentId);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [sub.assignmentId]);
 
     if (user.role === 'Student') {
       throw new ApiError(403, 'FORBIDDEN', 'Sinh viên không có quyền tải file gốc qua endpoint này.');
     }
-    if (user.role === 'Lecturer' && !isLecturerOfClass(db, user.id, asg.classId)) {
+    if (user.role === 'Lecturer' && !(await isLecturerOfClass(db, user.id, asg.classId))) {
       throw new ApiError(403, 'FORBIDDEN', 'Không có quyền tải file gốc bài nộp lớp khác.');
     }
     let grant = null;
     if (user.role === 'Admin') {
-      grant = findActiveBreakGlassGrant(db, user.id, {
+      grant = await findActiveBreakGlassGrant(db, user.id, {
         classId: asg.classId,
         assignmentId: asg.id,
         submissionId: sub.id,
@@ -531,7 +532,7 @@ export function registerSubmissionRoutes(router, db) {
     if (!targetFile) throw new ApiError(404, 'FILE_NOT_FOUND', 'Không tìm thấy file gốc.');
     const buf = readBuffer(targetFile.storageKey);
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'ORIGINAL_DOWNLOADED',
       actorId: user.id,
       role: user.role,
@@ -552,15 +553,15 @@ export function registerSubmissionRoutes(router, db) {
     res.end(buf);
   });
 
-  // PUT /api/v1/submissions/:id/grade (Lưu điểm Draft — FR-GRADE-02)
+  // PUT /api/v1/submissions/:id/grade
   router.put('/api/v1/submissions/:id/grade', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(params.id);
+    const user = await requireAuth(req, db);
+    const sub = await db.get('SELECT * FROM submissions WHERE id = ?', [params.id]);
     if (!sub) throw new ApiError(404, 'SUBMISSION_NOT_FOUND', 'Không tìm thấy bài nộp.');
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(sub.assignmentId);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [sub.assignmentId]);
 
-    if (user.role !== 'Lecturer' || !isLecturerOfClass(db, user.id, asg.classId)) {
-      writeAuditLog(db, {
+    if (user.role !== 'Lecturer' || !(await isLecturerOfClass(db, user.id, asg.classId))) {
+      await writeAuditLog(db, {
         event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
         actorId: user.id,
         role: user.role,
@@ -581,13 +582,14 @@ export function registerSubmissionRoutes(router, db) {
     }
 
     const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE submissions
-      SET gradeScore = ?, gradeFeedback = ?, gradeStatus = 'DRAFT', gradedBy = ?, gradedAt = ?
-      WHERE id = ?
-    `).run(score, feedback, user.id, now, sub.id);
+    await db.run(
+      `UPDATE submissions
+       SET gradeScore = ?, gradeFeedback = ?, gradeStatus = 'DRAFT', gradedBy = ?, gradedAt = ?
+       WHERE id = ?`,
+      [score, feedback, user.id, now, sub.id]
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'GRADE_SAVED_DRAFT',
       actorId: user.id,
       role: user.role,
@@ -608,14 +610,14 @@ export function registerSubmissionRoutes(router, db) {
     });
   });
 
-  // POST /api/v1/submissions/:id/publish-grade (Chuyển Draft -> Published)
-  router.post('/api/v1/submissions/:id/publish-grade', ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(params.id);
+  // POST /api/v1/submissions/:id/publish-grade
+  router.post('/api/v1/submissions/:id/publish-grade', async ({ req, res, params, requestId }) => {
+    const user = await requireAuth(req, db);
+    const sub = await db.get('SELECT * FROM submissions WHERE id = ?', [params.id]);
     if (!sub) throw new ApiError(404, 'SUBMISSION_NOT_FOUND', 'Không tìm thấy bài nộp.');
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(sub.assignmentId);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [sub.assignmentId]);
 
-    if (user.role !== 'Lecturer' || !isLecturerOfClass(db, user.id, asg.classId)) {
+    if (user.role !== 'Lecturer' || !(await isLecturerOfClass(db, user.id, asg.classId))) {
       throw new ApiError(403, 'FORBIDDEN', 'Chỉ giảng viên phụ trách mới được công bố điểm.');
     }
     if (sub.gradeScore === null || sub.gradeScore === undefined) {
@@ -623,11 +625,11 @@ export function registerSubmissionRoutes(router, db) {
     }
 
     const now = new Date().toISOString();
-    db.prepare("UPDATE submissions SET gradeStatus = 'PUBLISHED', publishedAt = ? WHERE id = ?").run(
-      now, sub.id
-    );
+    await db.run("UPDATE submissions SET gradeStatus = 'PUBLISHED', publishedAt = ? WHERE id = ?", [
+      now, sub.id,
+    ]);
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'GRADE_PUBLISHED',
       actorId: user.id,
       role: user.role,

@@ -19,7 +19,8 @@ export const CONFIG = {
   ACCESS_TOKEN_TTL_SECONDS: 60 * 60 * 2, // 2 giờ
   REFRESH_TOKEN_TTL_SECONDS: 60 * 60 * 24 * 7, // 7 ngày
 
-  // Đường dẫn lưu trữ dữ liệu cục bộ (tách biệt với thư mục Tài liệu hệ thống)
+  // Đường dẫn lưu trữ dữ liệu cục bộ / PostgreSQL trên Render
+  DATABASE_URL: process.env.DATABASE_URL || '',
   DATA_DIR: process.env.DATA_DIR || path.join(PROJECT_ROOT, 'backend', 'data'),
   DB_PATH: process.env.DB_PATH || path.join(PROJECT_ROOT, 'backend', 'data', 'app.sqlite'),
   STORAGE_DIR: process.env.STORAGE_DIR || path.join(PROJECT_ROOT, 'backend', 'data', 'storage'),

@@ -12,8 +12,8 @@ import { writeAuditLog } from '../services/audit.js';
 import { readBuffer } from '../services/storage.js';
 import { evaluateSessionTimeout } from '../services/viewerState.js';
 
-function getSessionOrThrow(db, sessionId) {
-  const session = db.prepare('SELECT * FROM viewer_sessions WHERE id = ?').get(sessionId);
+async function getSessionOrThrow(db, sessionId) {
+  const session = await db.get('SELECT * FROM viewer_sessions WHERE id = ?', [sessionId]);
   if (!session) throw new ApiError(404, 'SESSION_NOT_FOUND', 'Không tìm thấy phiên xem.');
   return session;
 }
@@ -25,21 +25,20 @@ function assertSessionOwner(session, user) {
 }
 
 export function registerViewerSessionRoutes(router, db) {
-  // POST /api/v1/assignments/:id/viewer-sessions (FR-PLAT-01, FR-VIEW-02, AT-PLAT-01, AT-SES-01)
+  // POST /api/v1/assignments/:id/viewer-sessions
   router.post('/api/v1/assignments/:id/viewer-sessions', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(params.id);
+    const user = await requireAuth(req, db);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [params.id]);
     if (!asg) throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập.');
 
-    // Kiểm tra quyền truy cập đề bài theo RBAC & Break-glass
     let breakGlassGrant = null;
     if (user.role === 'Student') {
-      if (asg.status !== 'PUBLISHED' || !isStudentInClass(db, user.id, asg.classId)) {
+      if (asg.status !== 'PUBLISHED' || !(await isStudentInClass(db, user.id, asg.classId))) {
         throw new ApiError(403, 'FORBIDDEN', 'Bạn không được giao bài tập này.');
       }
     } else if (user.role === 'Lecturer') {
-      if (!isLecturerOfClass(db, user.id, asg.classId)) {
-        writeAuditLog(db, {
+      if (!(await isLecturerOfClass(db, user.id, asg.classId))) {
+        await writeAuditLog(db, {
           event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
           actorId: user.id,
           role: user.role,
@@ -52,12 +51,12 @@ export function registerViewerSessionRoutes(router, db) {
         throw new ApiError(403, 'FORBIDDEN', 'Bạn không phụ trách lớp học này.');
       }
     } else if (user.role === 'Admin') {
-      breakGlassGrant = findActiveBreakGlassGrant(db, user.id, {
+      breakGlassGrant = await findActiveBreakGlassGrant(db, user.id, {
         classId: asg.classId,
         assignmentId: asg.id,
       });
       if (!breakGlassGrant) {
-        writeAuditLog(db, {
+        await writeAuditLog(db, {
           event: 'UNAUTHORIZED_ACCESS_ATTEMPT',
           actorId: user.id,
           role: user.role,
@@ -78,9 +77,8 @@ export function registerViewerSessionRoutes(router, db) {
     const osBuild = String(body.osBuild || '');
     const takeover = Boolean(body.takeover);
 
-    // Chặn hoàn toàn mở đề bảo vệ trên nền tảng không phải Windows Desktop (AT-PLAT-01)
     if (Boolean(asg.protectionRequired) && !CONFIG.ALLOWED_PROTECTED_PLATFORMS.includes(platform)) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         event: 'PLATFORM_BLOCKED',
         actorId: user.id,
         role: user.role,
@@ -100,18 +98,17 @@ export function registerViewerSessionRoutes(router, db) {
       );
     }
 
-    // Kiểm tra phiên cũ đang hoạt động (mỗi tài khoản chỉ có 01 Viewer Session hoạt động tại một thời điểm)
-    const activeSessions = db
-      .prepare(
-        `SELECT * FROM viewer_sessions
-         WHERE userId = ? AND state IN ('ACTIVE', 'RECONNECTING', 'INTERRUPTED', 'NEEDS_REVIEW')
-         ORDER BY createdAt DESC`
-      )
-      .all(user.id);
+    const activeSessions = await db.all(
+      `SELECT * FROM viewer_sessions
+       WHERE userId = ? AND state IN ('ACTIVE', 'RECONNECTING', 'INTERRUPTED', 'NEEDS_REVIEW')
+       ORDER BY createdAt DESC`,
+      [user.id]
+    );
 
-    const counterRow = db
-      .prepare('SELECT count FROM takeover_counters WHERE assignmentId = ? AND userId = ?')
-      .get(asg.id, user.id);
+    const counterRow = await db.get(
+      'SELECT count FROM takeover_counters WHERE assignmentId = ? AND userId = ?',
+      [asg.id, user.id]
+    );
     const currentTakeoverCount = counterRow ? Number(counterRow.count) : 0;
 
     let previousSessionRevoked = false;
@@ -129,7 +126,7 @@ export function registerViewerSessionRoutes(router, db) {
         );
       }
       if (currentTakeoverCount >= Number(asg.maxTakeovers)) {
-        writeAuditLog(db, {
+        await writeAuditLog(db, {
           event: 'TAKEOVER_LIMIT_EXCEEDED',
           actorId: user.id,
           role: user.role,
@@ -146,40 +143,41 @@ export function registerViewerSessionRoutes(router, db) {
         );
       }
 
-      // Thu hồi NGAY tất cả phiên cũ
       const sessionId = makeId('vs');
       for (const old of activeSessions) {
-        db.prepare(
+        await db.run(
           `UPDATE viewer_sessions
            SET state = 'REVOKED_BY_TAKEOVER', revokedBySessionId = ?, closedAt = ?
-           WHERE id = ?`
-        ).run(sessionId, nowIso, old.id);
+           WHERE id = ?`,
+          [sessionId, nowIso, old.id]
+        );
         revokedSessionId = old.id;
       }
 
       previousSessionRevoked = true;
       updatedTakeoverCount = currentTakeoverCount + 1;
 
-      db.prepare(`
-        INSERT INTO takeover_counters (assignmentId, userId, count, updatedAt)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(assignmentId, userId) DO UPDATE SET count = ?, updatedAt = ?
-      `).run(asg.id, user.id, updatedTakeoverCount, nowIso, updatedTakeoverCount, nowIso);
-
-      // Tạo phiên mới với cùng sessionId đã ghi vào revokedBySessionId
-      const sessionToken = `vst_${crypto.randomBytes(20).toString('hex')}`;
-      const autoReady = !asg.protectionRequired;
-      db.prepare(`
-        INSERT INTO viewer_sessions (
-          id, assignmentId, userId, sessionToken, platform, appVersion, osBuild,
-          state, envStatus, protectionStatus, lastHeartbeatAt, createdAt
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?)
-      `).run(
-        sessionId, asg.id, user.id, sessionToken, platform, appVersion, osBuild,
-        autoReady ? 'OK' : 'PENDING', autoReady ? 'ACTIVE' : 'PENDING', nowIso, nowIso
+      await db.run(
+        `INSERT INTO takeover_counters (assignmentId, userId, count, updatedAt)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (assignmentId, userId) DO UPDATE SET count = ?, updatedAt = ?`,
+        [asg.id, user.id, updatedTakeoverCount, nowIso, updatedTakeoverCount, nowIso]
       );
 
-      writeAuditLog(db, {
+      const sessionToken = `vst_${crypto.randomBytes(20).toString('hex')}`;
+      const autoReady = !asg.protectionRequired;
+      await db.run(
+        `INSERT INTO viewer_sessions (
+          id, assignmentId, userId, sessionToken, platform, appVersion, osBuild,
+          state, envStatus, protectionStatus, lastHeartbeatAt, createdAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?)`,
+        [
+          sessionId, asg.id, user.id, sessionToken, platform, appVersion, osBuild,
+          autoReady ? 'OK' : 'PENDING', autoReady ? 'ACTIVE' : 'PENDING', nowIso, nowIso,
+        ]
+      );
+
+      await writeAuditLog(db, {
         event: 'VIEWER_SESSION_TAKEN_OVER',
         actorId: user.id,
         role: user.role,
@@ -194,7 +192,7 @@ export function registerViewerSessionRoutes(router, db) {
       });
 
       if (breakGlassGrant) {
-        writeAuditLog(db, {
+        await writeAuditLog(db, {
           event: 'ADMIN_BREAK_GLASS_ACCESSED',
           actorId: user.id,
           role: user.role,
@@ -218,21 +216,21 @@ export function registerViewerSessionRoutes(router, db) {
       return;
     }
 
-    // Tạo phiên mới bình thường
     const sessionId = makeId('vs');
     const sessionToken = `vst_${crypto.randomBytes(20).toString('hex')}`;
     const autoReady = !asg.protectionRequired;
-    db.prepare(`
-      INSERT INTO viewer_sessions (
+    await db.run(
+      `INSERT INTO viewer_sessions (
         id, assignmentId, userId, sessionToken, platform, appVersion, osBuild,
         state, envStatus, protectionStatus, lastHeartbeatAt, createdAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?)
-    `).run(
-      sessionId, asg.id, user.id, sessionToken, platform, appVersion, osBuild,
-      autoReady ? 'OK' : 'PENDING', autoReady ? 'ACTIVE' : 'PENDING', nowIso, nowIso
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?)`,
+      [
+        sessionId, asg.id, user.id, sessionToken, platform, appVersion, osBuild,
+        autoReady ? 'OK' : 'PENDING', autoReady ? 'ACTIVE' : 'PENDING', nowIso, nowIso,
+      ]
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'VIEWER_SESSION_CREATED',
       actorId: user.id,
       role: user.role,
@@ -247,7 +245,7 @@ export function registerViewerSessionRoutes(router, db) {
     });
 
     if (breakGlassGrant) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         event: 'ADMIN_BREAK_GLASS_ACCESSED',
         actorId: user.id,
         role: user.role,
@@ -270,10 +268,10 @@ export function registerViewerSessionRoutes(router, db) {
     });
   });
 
-  // POST /api/v1/viewer-sessions/:id/environment-check (FR-VIEW-01, AT-CAP-02)
+  // POST /api/v1/viewer-sessions/:id/environment-check
   router.post('/api/v1/viewer-sessions/:id/environment-check', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const session = getSessionOrThrow(db, params.id);
+    const user = await requireAuth(req, db);
+    const session = await getSessionOrThrow(db, params.id);
     assertSessionOwner(session, user);
 
     if (session.state === 'REVOKED_BY_TAKEOVER') {
@@ -288,16 +286,16 @@ export function registerViewerSessionRoutes(router, db) {
 
     const osBuild = String(body.osBuild || session.osBuild || '');
     const appVersion = String(body.appVersion || session.appVersion || '');
-    const asg = db.prepare('SELECT classId, protectionRequired FROM assignments WHERE id = ?').get(session.assignmentId);
+    const asg = await db.get('SELECT classId, protectionRequired FROM assignments WHERE id = ?', [session.assignmentId]);
 
-    const waived = status !== 'OK' && hasWaiveEnvException(db, session.assignmentId, user.id);
+    const waived = status !== 'OK' && (await hasWaiveEnvException(db, session.assignmentId, user.id));
     const finalStatus = waived ? 'OK' : status;
 
-    db.prepare('UPDATE viewer_sessions SET envStatus = ?, osBuild = ?, appVersion = ? WHERE id = ?').run(
-      finalStatus, osBuild, appVersion, session.id
-    );
+    await db.run('UPDATE viewer_sessions SET envStatus = ?, osBuild = ?, appVersion = ? WHERE id = ?', [
+      finalStatus, osBuild, appVersion, session.id,
+    ]);
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'ENV_CHECK_RECORDED',
       actorId: user.id,
       role: user.role,
@@ -316,7 +314,6 @@ export function registerViewerSessionRoutes(router, db) {
       requestId,
     });
 
-    // Fail-closed nếu BLOCKED hoặc UNKNOWN
     if (Boolean(asg?.protectionRequired) && finalStatus !== 'OK') {
       throw new ApiError(
         422,
@@ -328,10 +325,10 @@ export function registerViewerSessionRoutes(router, db) {
     sendJson(res, 200, { sessionId: session.id, envStatus: finalStatus, waivedByException: waived });
   });
 
-  // POST /api/v1/viewer-sessions/:id/protection-status (FR-VIEW-03, FR-VIEW-04, FR-VIEW-08)
+  // POST /api/v1/viewer-sessions/:id/protection-status
   router.post('/api/v1/viewer-sessions/:id/protection-status', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const session = getSessionOrThrow(db, params.id);
+    const user = await requireAuth(req, db);
+    const session = await getSessionOrThrow(db, params.id);
     assertSessionOwner(session, user);
 
     if (session.state === 'REVOKED_BY_TAKEOVER') {
@@ -356,12 +353,13 @@ export function registerViewerSessionRoutes(router, db) {
     const appVersion = String(body.appVersion || session.appVersion || '');
     const errorCode = body.errorCode || null;
 
-    db.prepare(
-      'UPDATE viewer_sessions SET protectionStatus = ?, clientHardening = ?, osBuild = ?, appVersion = ? WHERE id = ?'
-    ).run(status, JSON.stringify(clientHardening), osBuild, appVersion, session.id);
+    await db.run(
+      'UPDATE viewer_sessions SET protectionStatus = ?, clientHardening = ?, osBuild = ?, appVersion = ? WHERE id = ?',
+      [status, JSON.stringify(clientHardening), osBuild, appVersion, session.id]
+    );
 
-    const asg = db.prepare('SELECT classId, protectionRequired FROM assignments WHERE id = ?').get(session.assignmentId);
-    writeAuditLog(db, {
+    const asg = await db.get('SELECT classId, protectionRequired FROM assignments WHERE id = ?', [session.assignmentId]);
+    await writeAuditLog(db, {
       event: 'PROTECTION_STATUS_RECORDED',
       actorId: user.id,
       role: user.role,
@@ -386,10 +384,10 @@ export function registerViewerSessionRoutes(router, db) {
     sendJson(res, 200, { sessionId: session.id, protectionStatus: status, clientHardening });
   });
 
-  // GET /api/v1/viewer-sessions/:id/content (Cache-Control: no-store, dynamic watermark)
-  router.get('/api/v1/viewer-sessions/:id/content', ({ req, res, params, query }) => {
-    const user = requireAuth(req, db);
-    const session = getSessionOrThrow(db, params.id);
+  // GET /api/v1/viewer-sessions/:id/content
+  router.get('/api/v1/viewer-sessions/:id/content', async ({ req, res, params, query }) => {
+    const user = await requireAuth(req, db);
+    const session = await getSessionOrThrow(db, params.id);
     assertSessionOwner(session, user);
 
     if (session.state === 'REVOKED_BY_TAKEOVER') {
@@ -399,7 +397,7 @@ export function registerViewerSessionRoutes(router, db) {
       throw new ApiError(410, 'SESSION_CLOSED', 'Phiên xem đã đóng.');
     }
 
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(session.assignmentId);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [session.assignmentId]);
     if (!asg || !asg.previewStorageKey) {
       throw new ApiError(404, 'CONTENT_NOT_AVAILABLE', 'Đề bài chưa có bản PDF để hiển thị.');
     }
@@ -447,10 +445,10 @@ export function registerViewerSessionRoutes(router, db) {
     );
   });
 
-  // POST /api/v1/viewer-sessions/:id/heartbeat (FR-VIEW-06, AT-SES-01, AT-SES-02)
-  router.post('/api/v1/viewer-sessions/:id/heartbeat', ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    let session = getSessionOrThrow(db, params.id);
+  // POST /api/v1/viewer-sessions/:id/heartbeat
+  router.post('/api/v1/viewer-sessions/:id/heartbeat', async ({ req, res, params, requestId }) => {
+    const user = await requireAuth(req, db);
+    let session = await getSessionOrThrow(db, params.id);
     assertSessionOwner(session, user);
 
     if (session.state === 'REVOKED_BY_TAKEOVER') {
@@ -460,16 +458,14 @@ export function registerViewerSessionRoutes(router, db) {
       throw new ApiError(410, 'SESSION_CLOSED', 'Phiên xem đã kết thúc.');
     }
 
-    // Đánh giá trạng thái trễ trước khi cập nhật nhịp mới (để ghi nhận RECONNECTING/NEEDS_REVIEW)
     const nowMs = Date.now();
-    session = evaluateSessionTimeout(db, session, nowMs, requestId);
+    session = await evaluateSessionTimeout(db, session, nowMs, requestId);
 
     const nowIso = new Date(nowMs).toISOString();
-    // Nếu chưa bị NEEDS_REVIEW, heartbeat đưa phiên trở về ACTIVE
     const nextState = session.state === 'NEEDS_REVIEW' ? 'NEEDS_REVIEW' : 'ACTIVE';
-    db.prepare('UPDATE viewer_sessions SET lastHeartbeatAt = ?, state = ? WHERE id = ?').run(
-      nowIso, nextState, session.id
-    );
+    await db.run('UPDATE viewer_sessions SET lastHeartbeatAt = ?, state = ? WHERE id = ?', [
+      nowIso, nextState, session.id,
+    ]);
 
     sendJson(res, 200, {
       sessionId: session.id,
@@ -480,15 +476,15 @@ export function registerViewerSessionRoutes(router, db) {
     });
   });
 
-  // POST /api/v1/viewer-sessions/:id/force-terminate (GV phụ trách hoặc Admin buộc đóng phiên treo)
-  router.post('/api/v1/viewer-sessions/:id/force-terminate', ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const session = getSessionOrThrow(db, params.id);
-    const asg = db.prepare('SELECT classId FROM assignments WHERE id = ?').get(session.assignmentId);
+  // POST /api/v1/viewer-sessions/:id/force-terminate
+  router.post('/api/v1/viewer-sessions/:id/force-terminate', async ({ req, res, params, requestId }) => {
+    const user = await requireAuth(req, db);
+    const session = await getSessionOrThrow(db, params.id);
+    const asg = await db.get('SELECT classId FROM assignments WHERE id = ?', [session.assignmentId]);
 
     const allowed =
       user.role === 'Admin' ||
-      (user.role === 'Lecturer' && asg && isLecturerOfClass(db, user.id, asg.classId));
+      (user.role === 'Lecturer' && asg && (await isLecturerOfClass(db, user.id, asg.classId)));
 
     if (!allowed) {
       throw new ApiError(403, 'FORBIDDEN', 'Chỉ giảng viên phụ trách hoặc Admin mới có quyền force-terminate.');
@@ -499,11 +495,12 @@ export function registerViewerSessionRoutes(router, db) {
       0,
       Math.round((new Date(nowIso).getTime() - new Date(session.createdAt).getTime()) / 1000)
     );
-    db.prepare(
-      "UPDATE viewer_sessions SET state = 'FORCE_TERMINATED', closedAt = ?, durationSeconds = ? WHERE id = ?"
-    ).run(nowIso, duration, session.id);
+    await db.run(
+      "UPDATE viewer_sessions SET state = 'FORCE_TERMINATED', closedAt = ?, durationSeconds = ? WHERE id = ?",
+      [nowIso, duration, session.id]
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'VIEWER_SESSION_CLOSED',
       actorId: user.id,
       role: user.role,
@@ -520,9 +517,9 @@ export function registerViewerSessionRoutes(router, db) {
   });
 
   // POST /api/v1/viewer-sessions/:id/close
-  router.post('/api/v1/viewer-sessions/:id/close', ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    const session = getSessionOrThrow(db, params.id);
+  router.post('/api/v1/viewer-sessions/:id/close', async ({ req, res, params, requestId }) => {
+    const user = await requireAuth(req, db);
+    const session = await getSessionOrThrow(db, params.id);
     assertSessionOwner(session, user);
 
     const nowIso = new Date().toISOString();
@@ -530,12 +527,13 @@ export function registerViewerSessionRoutes(router, db) {
       0,
       Math.round((new Date(nowIso).getTime() - new Date(session.createdAt).getTime()) / 1000)
     );
-    db.prepare(
-      "UPDATE viewer_sessions SET state = 'CLOSED', closedAt = ?, durationSeconds = ? WHERE id = ?"
-    ).run(nowIso, duration, session.id);
+    await db.run(
+      "UPDATE viewer_sessions SET state = 'CLOSED', closedAt = ?, durationSeconds = ? WHERE id = ?",
+      [nowIso, duration, session.id]
+    );
 
-    const asg = db.prepare('SELECT classId FROM assignments WHERE id = ?').get(session.assignmentId);
-    writeAuditLog(db, {
+    const asg = await db.get('SELECT classId FROM assignments WHERE id = ?', [session.assignmentId]);
+    await writeAuditLog(db, {
       event: 'VIEWER_SESSION_CLOSED',
       actorId: user.id,
       role: user.role,
@@ -550,24 +548,25 @@ export function registerViewerSessionRoutes(router, db) {
     sendJson(res, 200, { sessionId: session.id, state: 'CLOSED', durationSeconds: duration });
   });
 
-  // GET /api/v1/assignments/:id/viewer-sessions (hữu ích cho GV theo dõi phiên treo để force-terminate)
-  router.get('/api/v1/assignments/:id/viewer-sessions', ({ req, res, params }) => {
-    const user = requireAuth(req, db);
-    const asg = db.prepare('SELECT classId FROM assignments WHERE id = ?').get(params.id);
+  // GET /api/v1/assignments/:id/viewer-sessions
+  router.get('/api/v1/assignments/:id/viewer-sessions', async ({ req, res, params }) => {
+    const user = await requireAuth(req, db);
+    const asg = await db.get('SELECT classId FROM assignments WHERE id = ?', [params.id]);
     if (!asg) throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập.');
     const allowed =
       user.role === 'Admin' ||
-      (user.role === 'Lecturer' && isLecturerOfClass(db, user.id, asg.classId));
+      (user.role === 'Lecturer' && (await isLecturerOfClass(db, user.id, asg.classId)));
     if (!allowed) throw new ApiError(403, 'FORBIDDEN', 'Không có quyền xem danh sách phiên.');
 
-    const rows = db.prepare(`
-      SELECT vs.id, vs.assignmentId, vs.userId, u.fullName, u.studentCode, vs.platform,
-             vs.state, vs.envStatus, vs.protectionStatus, vs.lastHeartbeatAt, vs.createdAt, vs.closedAt
-      FROM viewer_sessions vs
-      INNER JOIN users u ON u.id = vs.userId
-      WHERE vs.assignmentId = ?
-      ORDER BY vs.createdAt DESC
-    `).all(params.id);
+    const rows = await db.all(
+      `SELECT vs.id, vs.assignmentId, vs.userId, u.fullName, u.studentCode, vs.platform,
+              vs.state, vs.envStatus, vs.protectionStatus, vs.lastHeartbeatAt, vs.createdAt, vs.closedAt
+       FROM viewer_sessions vs
+       INNER JOIN users u ON u.id = vs.userId
+       WHERE vs.assignmentId = ?
+       ORDER BY vs.createdAt DESC`,
+      [params.id]
+    );
 
     sendJson(res, 200, { items: rows });
   });

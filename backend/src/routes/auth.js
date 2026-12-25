@@ -16,9 +16,9 @@ export function registerAuthRoutes(router, db) {
       throw new ApiError(400, 'INVALID_CREDENTIALS', 'Vui lòng nhập email và mật khẩu.');
     }
 
-    const row = db.prepare('SELECT * FROM users WHERE lower(email) = ?').get(email);
+    const row = await db.get('SELECT * FROM users WHERE lower(email) = ?', [email]);
     if (!row || !row.isActive || !verifyPassword(password, row.passwordHash)) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         event: 'AUTH_LOGIN',
         actorId: row?.id || null,
         role: row?.role || null,
@@ -39,11 +39,12 @@ export function registerAuthRoutes(router, db) {
     const now = new Date();
     const expiresAt = new Date(now.getTime() + CONFIG.REFRESH_TOKEN_TTL_SECONDS * 1000).toISOString();
 
-    db.prepare(
-      'INSERT INTO refresh_tokens (token, userId, expiresAt, revoked, createdAt) VALUES (?, ?, ?, 0, ?)'
-    ).run(refreshToken, user.id, expiresAt, now.toISOString());
+    await db.run(
+      'INSERT INTO refresh_tokens (token, userId, expiresAt, revoked, createdAt) VALUES (?, ?, ?, 0, ?)',
+      [refreshToken, user.id, expiresAt, now.toISOString()]
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'AUTH_LOGIN',
       actorId: user.id,
       role: user.role,
@@ -69,12 +70,12 @@ export function registerAuthRoutes(router, db) {
       throw new ApiError(401, 'INVALID_REFRESH_TOKEN', 'Thiếu refresh token.');
     }
 
-    const rtRow = db.prepare('SELECT * FROM refresh_tokens WHERE token = ?').get(refreshToken);
+    const rtRow = await db.get('SELECT * FROM refresh_tokens WHERE token = ?', [refreshToken]);
     if (!rtRow || rtRow.revoked || new Date(rtRow.expiresAt).getTime() < Date.now()) {
       throw new ApiError(401, 'INVALID_REFRESH_TOKEN', 'Refresh token không hợp lệ hoặc đã thu hồi.');
     }
 
-    const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(rtRow.userId);
+    const userRow = await db.get('SELECT * FROM users WHERE id = ?', [rtRow.userId]);
     if (!userRow || !userRow.isActive) {
       throw new ApiError(401, 'UNAUTHORIZED', 'Tài khoản không khả dụng.');
     }
@@ -98,18 +99,18 @@ export function registerAuthRoutes(router, db) {
     const body = await readJsonBody(req);
     let user = null;
     try {
-      user = requireAuth(req, db);
+      user = await requireAuth(req, db);
     } catch {
       // Cho phép logout bằng refreshToken kể cả khi access token đã hết hạn
     }
 
     if (body.refreshToken) {
-      db.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE token = ?').run(String(body.refreshToken));
+      await db.run('UPDATE refresh_tokens SET revoked = 1 WHERE token = ?', [String(body.refreshToken)]);
     } else if (user) {
-      db.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE userId = ?').run(user.id);
+      await db.run('UPDATE refresh_tokens SET revoked = 1 WHERE userId = ?', [user.id]);
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'AUTH_LOGOUT',
       actorId: user?.id || null,
       role: user?.role || null,
@@ -121,17 +122,16 @@ export function registerAuthRoutes(router, db) {
   });
 
   // GET /api/v1/users/me
-  router.get('/api/v1/users/me', ({ req, res }) => {
-    const user = requireAuth(req, db);
+  router.get('/api/v1/users/me', async ({ req, res }) => {
+    const user = await requireAuth(req, db);
     sendJson(res, 200, user);
   });
 
   // PATCH /api/v1/users/me (FR-PROFILE-01: chặn tự thay đổi role hoặc subPermissions)
   router.patch('/api/v1/users/me', async ({ req, res, requestId }) => {
-    const user = requireAuth(req, db);
+    const user = await requireAuth(req, db);
     const body = await readJsonBody(req);
 
-    // Ghi nhận nếu user cố tình gửi role hoặc subPermissions
     const attemptedPrivilegeChange =
       'role' in body || 'subPermissions' in body || 'isActive' in body;
 
@@ -144,13 +144,14 @@ export function registerAuthRoutes(router, db) {
     }
 
     const updatedAt = new Date().toISOString();
-    db.prepare(
-      'UPDATE users SET fullName = ?, phone = ?, department = ?, updatedAt = ? WHERE id = ?'
-    ).run(fullName, phone, department, updatedAt, user.id);
+    await db.run(
+      'UPDATE users SET fullName = ?, phone = ?, department = ?, updatedAt = ? WHERE id = ?',
+      [fullName, phone, department, updatedAt, user.id]
+    );
 
-    const updated = formatUserPublic(db.prepare('SELECT * FROM users WHERE id = ?').get(user.id));
+    const updated = formatUserPublic(await db.get('SELECT * FROM users WHERE id = ?', [user.id]));
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'PROFILE_UPDATED',
       actorId: user.id,
       role: user.role,

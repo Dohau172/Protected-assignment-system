@@ -48,11 +48,11 @@ function serveStaticWebPortal(res, pathname) {
 
 /**
  * Tạo HTTP server và gắn toàn bộ route /api/v1 + phục vụ Web Portal.
- * Tách riêng hàm createApp() giúp dễ viết unit/acceptance test.
+ * Tự động chọn PostgreSQL (nếu có DATABASE_URL) hoặc SQLite (local/test).
  */
-export function createApp({ db = null, seed = true, enableBackgroundSweep = true } = {}) {
-  const database = db || getDb();
-  if (seed) seedDatabase(database);
+export async function createApp({ db = null, seed = true, enableBackgroundSweep = true } = {}) {
+  const database = db || (await getDb());
+  if (seed) await seedDatabase(database);
 
   const router = new Router();
   registerAuthRoutes(router, database);
@@ -65,10 +65,10 @@ export function createApp({ db = null, seed = true, enableBackgroundSweep = true
 
   let sweepTimer = null;
   if (enableBackgroundSweep) {
-    sweepTimer = setInterval(() => {
+    sweepTimer = setInterval(async () => {
       try {
-        sweepExpiredViewerSessions(database);
-        sweepExpiredExceptions(database);
+        await sweepExpiredViewerSessions(database);
+        await sweepExpiredExceptions(database);
       } catch {
         // Bỏ qua nếu server đang đóng
       }
@@ -116,7 +116,6 @@ export function createApp({ db = null, seed = true, enableBackgroundSweep = true
       return;
     }
 
-    // Phục vụ giao diện Web Portal tại /
     if (!serveStaticWebPortal(res, pathname)) {
       res.writeHead(404);
       res.end('Web Portal not found');

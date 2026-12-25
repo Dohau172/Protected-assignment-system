@@ -10,6 +10,9 @@
     "seed": "node backend/src/seed.js",
     "test": "node --test tests/acceptance.test.js"
   },
+  "dependencies": {
+    "pg": "^8.13.1"
+  },
   "engines": {
     "node": ">=22.5.0"
   }

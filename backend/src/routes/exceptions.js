@@ -11,31 +11,32 @@ import { sweepExpiredExceptions } from '../services/viewerState.js';
 
 export function registerExceptionRoutes(router, db) {
   // GET /api/v1/exceptions
-  router.get('/api/v1/exceptions', ({ req, res }) => {
-    const user = requireAuth(req, db);
-    sweepExpiredExceptions(db);
+  router.get('/api/v1/exceptions', async ({ req, res }) => {
+    const user = await requireAuth(req, db);
+    await sweepExpiredExceptions(db);
 
     let rows = [];
     if (user.role === 'Admin') {
-      rows = db.prepare(`
+      rows = await db.all(`
         SELECT e.*, s.fullName AS studentName, a.title AS assignmentTitle, c.code AS classCode
         FROM exceptions e
         INNER JOIN users s ON s.id = e.studentId
         INNER JOIN assignments a ON a.id = e.assignmentId
         INNER JOIN classes c ON c.id = e.classId
         ORDER BY e.createdAt DESC
-      `).all();
+      `);
     } else if (user.role === 'Lecturer') {
-      rows = db.prepare(`
-        SELECT e.*, s.fullName AS studentName, a.title AS assignmentTitle, c.code AS classCode
-        FROM exceptions e
-        INNER JOIN users s ON s.id = e.studentId
-        INNER JOIN assignments a ON a.id = e.assignmentId
-        INNER JOIN classes c ON c.id = e.classId
-        LEFT JOIN class_members cm ON cm.classId = c.id AND cm.userId = ? AND cm.memberRole = 'Lecturer'
-        WHERE c.lecturerId = ? OR cm.userId IS NOT NULL
-        ORDER BY e.createdAt DESC
-      `).all(user.id, user.id);
+      rows = await db.all(
+        `SELECT e.*, s.fullName AS studentName, a.title AS assignmentTitle, c.code AS classCode
+         FROM exceptions e
+         INNER JOIN users s ON s.id = e.studentId
+         INNER JOIN assignments a ON a.id = e.assignmentId
+         INNER JOIN classes c ON c.id = e.classId
+         LEFT JOIN class_members cm ON cm.classId = c.id AND cm.userId = ? AND cm.memberRole = 'Lecturer'
+         WHERE c.lecturerId = ? OR cm.userId IS NOT NULL
+         ORDER BY e.createdAt DESC`,
+        [user.id, user.id]
+      );
     } else {
       throw new ApiError(403, 'FORBIDDEN', 'Sinh viên không có quyền xem danh sách yêu cầu ngoại lệ.');
     }
@@ -46,10 +47,10 @@ export function registerExceptionRoutes(router, db) {
     });
   });
 
-  // POST /api/v1/exceptions (Bước 1–2: GV tạo yêu cầu; tự động kiểm tra ngưỡng 15 phút)
+  // POST /api/v1/exceptions
   router.post('/api/v1/exceptions', async ({ req, res, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Lecturer'], db, { resource: 'exceptions', requestId });
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Lecturer'], db, { resource: 'exceptions', requestId });
 
     const body = await readJsonBody(req);
     const studentId = String(body.studentId || '').trim();
@@ -62,29 +63,29 @@ export function registerExceptionRoutes(router, db) {
     if (!studentId || !assignmentId || !reason) {
       throw new ApiError(400, 'VALIDATION_ERROR', 'Cần nhập studentId, assignmentId và reason.');
     }
-    const asg = db.prepare('SELECT * FROM assignments WHERE id = ?').get(assignmentId);
+    const asg = await db.get('SELECT * FROM assignments WHERE id = ?', [assignmentId]);
     if (!asg) throw new ApiError(404, 'ASSIGNMENT_NOT_FOUND', 'Không tìm thấy bài tập.');
-    if (!isLecturerOfClass(db, user.id, asg.classId)) {
+    if (!(await isLecturerOfClass(db, user.id, asg.classId))) {
       throw new ApiError(403, 'FORBIDDEN', 'Bạn không phụ trách lớp học của bài tập này.');
     }
 
-    // Bước 2: Kiểm tra ngưỡng mặc định 15 phút
     const requiresEscalation = requestedExtraMinutes > CONFIG.EXCEPTION_ESCALATION_THRESHOLD_MINUTES;
     const status = requiresEscalation ? 'PENDING_ESCALATION' : 'PENDING_ADMIN';
     const id = makeId('exc');
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO exceptions (
+    await db.run(
+      `INSERT INTO exceptions (
         id, studentId, assignmentId, classId, requestedBy, errorSummary, reason,
         scope, requestedExtraMinutes, requiresEscalation, status, createdAt, updatedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id, studentId, assignmentId, asg.classId, user.id, errorSummary, reason,
-      scope, requestedExtraMinutes, requiresEscalation ? 1 : 0, status, now, now
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id, studentId, assignmentId, asg.classId, user.id, errorSummary, reason,
+        scope, requestedExtraMinutes, requiresEscalation ? 1 : 0, status, now, now,
+      ]
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'EXCEPTION_REQUESTED',
       actorId: user.id,
       role: user.role,
@@ -118,12 +119,12 @@ export function registerExceptionRoutes(router, db) {
     });
   });
 
-  // POST /api/v1/exceptions/:id/approve (Bước 3: vượt ngưỡng 15 phút yêu cầu canApproveEscalation)
+  // POST /api/v1/exceptions/:id/approve
   router.post('/api/v1/exceptions/:id/approve', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Admin'], db, { resource: `exception:${params.id}/approve`, requestId });
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Admin'], db, { resource: `exception:${params.id}/approve`, requestId });
 
-    const exc = db.prepare('SELECT * FROM exceptions WHERE id = ?').get(params.id);
+    const exc = await db.get('SELECT * FROM exceptions WHERE id = ?', [params.id]);
     if (!exc) throw new ApiError(404, 'EXCEPTION_NOT_FOUND', 'Không tìm thấy yêu cầu ngoại lệ.');
     if (!['PENDING_ADMIN', 'PENDING_ESCALATION'].includes(exc.status)) {
       throw new ApiError(409, 'INVALID_STATE', `Yêu cầu đang ở trạng thái ${exc.status}.`);
@@ -143,13 +144,14 @@ export function registerExceptionRoutes(router, db) {
     const decisionReason = String(body.reason || 'Đồng ý phê duyệt ngoại lệ').trim();
     const now = new Date().toISOString();
 
-    db.prepare(`
-      UPDATE exceptions
-      SET status = 'APPROVED', approverId = ?, decisionReason = ?, decidedAt = ?, updatedAt = ?
-      WHERE id = ?
-    `).run(user.id, decisionReason, now, now, exc.id);
+    await db.run(
+      `UPDATE exceptions
+       SET status = 'APPROVED', approverId = ?, decisionReason = ?, decidedAt = ?, updatedAt = ?
+       WHERE id = ?`,
+      [user.id, decisionReason, now, now, exc.id]
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'EXCEPTION_APPROVED',
       actorId: user.id,
       role: user.role,
@@ -177,12 +179,12 @@ export function registerExceptionRoutes(router, db) {
     });
   });
 
-  // POST /api/v1/exceptions/:id/reject (Bước 3)
+  // POST /api/v1/exceptions/:id/reject
   router.post('/api/v1/exceptions/:id/reject', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Admin'], db, { resource: `exception:${params.id}/reject`, requestId });
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Admin'], db, { resource: `exception:${params.id}/reject`, requestId });
 
-    const exc = db.prepare('SELECT * FROM exceptions WHERE id = ?').get(params.id);
+    const exc = await db.get('SELECT * FROM exceptions WHERE id = ?', [params.id]);
     if (!exc) throw new ApiError(404, 'EXCEPTION_NOT_FOUND', 'Không tìm thấy yêu cầu ngoại lệ.');
     if (!['PENDING_ADMIN', 'PENDING_ESCALATION'].includes(exc.status)) {
       throw new ApiError(409, 'INVALID_STATE', `Yêu cầu đang ở trạng thái ${exc.status}.`);
@@ -193,13 +195,14 @@ export function registerExceptionRoutes(router, db) {
     if (!reason) throw new ApiError(400, 'VALIDATION_ERROR', 'Vui lòng nhập lý do từ chối.');
 
     const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE exceptions
-      SET status = 'REJECTED', approverId = ?, decisionReason = ?, decidedAt = ?, updatedAt = ?
-      WHERE id = ?
-    `).run(user.id, reason, now, now, exc.id);
+    await db.run(
+      `UPDATE exceptions
+       SET status = 'REJECTED', approverId = ?, decisionReason = ?, decidedAt = ?, updatedAt = ?
+       WHERE id = ?`,
+      [user.id, reason, now, now, exc.id]
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'EXCEPTION_REJECTED',
       actorId: user.id,
       role: user.role,
@@ -215,14 +218,14 @@ export function registerExceptionRoutes(router, db) {
     sendJson(res, 200, { id: exc.id, status: 'REJECTED', approverId: user.id, decisionReason: reason });
   });
 
-  // POST /api/v1/exceptions/:id/apply (Bước 4–5: GV áp dụng ngoại lệ đã duyệt, đặt expiresAt)
+  // POST /api/v1/exceptions/:id/apply
   router.post('/api/v1/exceptions/:id/apply', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Lecturer'], db, { resource: `exception:${params.id}/apply`, requestId });
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Lecturer'], db, { resource: `exception:${params.id}/apply`, requestId });
 
-    const exc = db.prepare('SELECT * FROM exceptions WHERE id = ?').get(params.id);
+    const exc = await db.get('SELECT * FROM exceptions WHERE id = ?', [params.id]);
     if (!exc) throw new ApiError(404, 'EXCEPTION_NOT_FOUND', 'Không tìm thấy yêu cầu ngoại lệ.');
-    if (!isLecturerOfClass(db, user.id, exc.classId)) {
+    if (!(await isLecturerOfClass(db, user.id, exc.classId))) {
       throw new ApiError(403, 'FORBIDDEN', 'Bạn không phụ trách lớp học này.');
     }
     if (exc.status !== 'APPROVED') {
@@ -237,13 +240,14 @@ export function registerExceptionRoutes(router, db) {
       ? new Date(body.expiresAt).toISOString()
       : new Date(nowMs + validHours * 3600 * 1000).toISOString();
 
-    db.prepare(`
-      UPDATE exceptions
-      SET status = 'APPLIED', appliedBy = ?, appliedAt = ?, expiresAt = ?, updatedAt = ?
-      WHERE id = ?
-    `).run(user.id, nowIso, expiresAt, nowIso, exc.id);
+    await db.run(
+      `UPDATE exceptions
+       SET status = 'APPLIED', appliedBy = ?, appliedAt = ?, expiresAt = ?, updatedAt = ?
+       WHERE id = ?`,
+      [user.id, nowIso, expiresAt, nowIso, exc.id]
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'EXCEPTION_APPLIED',
       actorId: user.id,
       role: user.role,

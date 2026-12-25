@@ -3,7 +3,7 @@ services:
     name: protected-assignment-system
     runtime: node
     plan: free
-    buildCommand: npm --version && node -v
+    buildCommand: npm install --omit=dev
     startCommand: npm start
     healthCheckPath: /api/v1/health
     envVars:
@@ -15,10 +15,4 @@ services:
         generateValue: true
       - key: EXCEPTION_THRESHOLD_MINUTES
         value: "15"
-      # Nếu nâng lên gói có Persistent Disk (mount tại /var/data), bỏ comment 3 dòng dưới:
-      # - key: DATA_DIR
-      #   value: /var/data
-      # - key: DB_PATH
-      #   value: /var/data/app.sqlite
-      # - key: STORAGE_DIR
-      #   value: /var/data/storage
+      # Gắn biến DATABASE_URL bằng Internal Database URL của database protected-assignment-db trên Render Dashboard

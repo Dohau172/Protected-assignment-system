@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CONFIG } from '../backend/src/config.js';
-import { resetDbForTests, seedDatabase } from '../backend/src/db.js';
+import { resetDbForTests, seedDatabase, toPostgresSql, normalizePgRow } from '../backend/src/db.js';
 import { createApp } from '../backend/src/app.js';
 import { generateSimplePdf } from '../backend/src/utils/pdf.js';
 
@@ -42,9 +42,9 @@ describe('SRS v1.6 — Đầy đủ 12 ca kiểm thử nghiệm thu (AT)', () =>
   let tokSv1, tokGv1, tokGv2, tokAdmin1, tokSuper1, tokSuper2;
 
   before(async () => {
-    db = resetDbForTests(dbPath);
-    seedDatabase(db);
-    const app = createApp({ db, seed: false, enableBackgroundSweep: false });
+    db = await resetDbForTests(dbPath);
+    await seedDatabase(db);
+    const app = await createApp({ db, seed: false, enableBackgroundSweep: false });
     server = app.server;
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const addr = server.address();
@@ -224,23 +224,23 @@ describe('SRS v1.6 — Đầy đủ 12 ca kiểm thử nghiệm thu (AT)', () =>
     const sid = sess.data.sessionId;
 
     // 15s
-    db.prepare('UPDATE viewer_sessions SET lastHeartbeatAt = ? WHERE id = ?').run(
-      new Date(Date.now() - 15_000).toISOString(), sid
-    );
+    await db.run('UPDATE viewer_sessions SET lastHeartbeatAt = ? WHERE id = ?', [
+      new Date(Date.now() - 15_000).toISOString(), sid,
+    ]);
     const h1 = await req('POST', `/api/v1/viewer-sessions/${sid}/heartbeat`, { token: tokSv1 });
     assert.equal(h1.data.previousState, 'ACTIVE');
 
     // 60s
-    db.prepare('UPDATE viewer_sessions SET lastHeartbeatAt = ? WHERE id = ?').run(
-      new Date(Date.now() - 60_000).toISOString(), sid
-    );
+    await db.run('UPDATE viewer_sessions SET lastHeartbeatAt = ? WHERE id = ?', [
+      new Date(Date.now() - 60_000).toISOString(), sid,
+    ]);
     const h2 = await req('POST', `/api/v1/viewer-sessions/${sid}/heartbeat`, { token: tokSv1 });
     assert.equal(h2.data.previousState, 'RECONNECTING');
 
     // 150s
-    db.prepare('UPDATE viewer_sessions SET lastHeartbeatAt = ? WHERE id = ?').run(
-      new Date(Date.now() - 150_000).toISOString(), sid
-    );
+    await db.run('UPDATE viewer_sessions SET lastHeartbeatAt = ? WHERE id = ?', [
+      new Date(Date.now() - 150_000).toISOString(), sid,
+    ]);
     const h3 = await req('POST', `/api/v1/viewer-sessions/${sid}/heartbeat`, { token: tokSv1 });
     assert.equal(h3.data.previousState, 'NEEDS_REVIEW');
 
@@ -476,10 +476,10 @@ describe('SRS v1.6 — Đầy đủ 12 ca kiểm thử nghiệm thu (AT)', () =>
     // Giả lập đồng hồ đã qua dueAt 60 giây (vẫn nằm trong grace window 120 giây)
     const fakeDueAt = new Date(Date.now() - 60_000).toISOString();
     const fakeCreatedBeforeDue = new Date(Date.now() - 90_000).toISOString();
-    db.prepare('UPDATE assignments SET dueAt = ? WHERE id = ?').run(fakeDueAt, asg.data.id);
-    db.prepare('UPDATE presign_sessions SET createdAt = ?, dueAtSnapshot = ? WHERE id = ?').run(
-      fakeCreatedBeforeDue, fakeDueAt, pre.data.presignId
-    );
+    await db.run('UPDATE assignments SET dueAt = ? WHERE id = ?', [fakeDueAt, asg.data.id]);
+    await db.run('UPDATE presign_sessions SET createdAt = ?, dueAtSnapshot = ? WHERE id = ?', [
+      fakeCreatedBeforeDue, fakeDueAt, pre.data.presignId,
+    ]);
 
     // Complete trong grace window 120s → THÀNH CÔNG & không gắn LATE
     const comp = await req('POST', `/api/v1/assignments/${asg.data.id}/submissions/complete`, {
@@ -504,5 +504,24 @@ describe('SRS v1.6 — Đầy đủ 12 ca kiểm thử nghiệm thu (AT)', () =>
       Array.from({ length: 50 }, () => req('GET', '/api/v1/assignments', { token: tokSv1 }))
     );
     assert.ok(Date.now() - t0 < 2000, 'API đọc đồng thời phải < 2s');
+  });
+
+  it('PG-ADAPTER: Chuyển đổi placeholder ? -> $1/$2 và chuẩn hóa tên cột lowercase -> camelCase', () => {
+    const pgSql = toPostgresSql("SELECT * FROM users WHERE email = ? AND role = 'Admin?' AND isActive = ?");
+    assert.equal(pgSql, "SELECT * FROM users WHERE email = $1 AND role = 'Admin?' AND isActive = $2");
+
+    const normalized = normalizePgRow({
+      id: 'usr_1',
+      fullname: 'Nguyễn A',
+      subpermissions: '[]',
+      protectionrequired: 1,
+      cnt: '5',
+      maxver: '2',
+    });
+    assert.equal(normalized.fullName, 'Nguyễn A');
+    assert.equal(normalized.subPermissions, '[]');
+    assert.equal(normalized.protectionRequired, 1);
+    assert.equal(normalized.cnt, 5);
+    assert.equal(normalized.maxVer, 2);
   });
 });

@@ -1,14 +1,14 @@
 import { CONFIG } from './config.js';
 import { createApp } from './app.js';
 
-const { server } = createApp();
+const { server, db } = await createApp();
 
 server.listen(CONFIG.PORT, CONFIG.HOST, () => {
   console.log('=======================================================');
   console.log(` Protected Assignment System v${CONFIG.APP_VERSION}`);
   console.log(` Web Portal : http://${CONFIG.HOST}:${CONFIG.PORT}`);
   console.log(` API Base   : http://${CONFIG.HOST}:${CONFIG.PORT}/api/v1`);
-  console.log(` Database   : ${CONFIG.DB_PATH}`);
+  console.log(` DB Dialect : ${db.dialect}${db.dialect === 'sqlite' ? ` (${CONFIG.DB_PATH})` : ' (DATABASE_URL)'}`);
   console.log('-------------------------------------------------------');
   console.log(' Tai khoan demo (mat khau chung: Demo@123):');
   console.log('   Student         : sv1@edu.vn, sv2@edu.vn');

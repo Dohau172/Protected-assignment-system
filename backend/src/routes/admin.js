@@ -11,17 +11,17 @@ import { listAuditLogs, writeAuditLog } from '../services/audit.js';
 
 export function registerAdminRoutes(router, db) {
   // GET /api/v1/admin/users
-  router.get('/api/v1/admin/users', ({ req, res, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Admin'], db, { resource: 'admin/users', requestId });
-    const rows = db.prepare('SELECT * FROM users ORDER BY role ASC, fullName ASC').all();
+  router.get('/api/v1/admin/users', async ({ req, res, requestId }) => {
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Admin'], db, { resource: 'admin/users', requestId });
+    const rows = await db.all('SELECT * FROM users ORDER BY role ASC, fullName ASC');
     sendJson(res, 200, { items: rows.map(formatUserPublic) });
   });
 
   // POST /api/v1/admin/users
   router.post('/api/v1/admin/users', async ({ req, res, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Admin'], db, { resource: 'admin/users', requestId });
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Admin'], db, { resource: 'admin/users', requestId });
 
     const body = await readJsonBody(req);
     const email = String(body.email || '').trim().toLowerCase();
@@ -39,19 +39,20 @@ export function registerAdminRoutes(router, db) {
     const id = makeId('usr');
     const now = new Date().toISOString();
     try {
-      db.prepare(`
-        INSERT INTO users (id, email, passwordHash, fullName, role, subPermissions, department, studentCode, createdAt, updatedAt)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        id, email, hashPassword(password), fullName, role,
-        JSON.stringify(role === 'Admin' ? subPermissions : []),
-        String(body.department || ''), String(body.studentCode || ''), now, now
+      await db.run(
+        `INSERT INTO users (id, email, passwordHash, fullName, role, subPermissions, department, studentCode, createdAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id, email, hashPassword(password), fullName, role,
+          JSON.stringify(role === 'Admin' ? subPermissions : []),
+          String(body.department || ''), String(body.studentCode || ''), now, now,
+        ]
       );
     } catch {
       throw new ApiError(409, 'EMAIL_EXISTS', `Email ${email} đã tồn tại.`);
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'USER_CREATED',
       actorId: user.id,
       role: user.role,
@@ -61,28 +62,28 @@ export function registerAdminRoutes(router, db) {
       requestId,
     });
 
-    sendJson(res, 201, formatUserPublic(db.prepare('SELECT * FROM users WHERE id = ?').get(id)));
+    sendJson(res, 201, formatUserPublic(await db.get('SELECT * FROM users WHERE id = ?', [id])));
   });
 
   // GET /api/v1/admin/academic-access-requests
-  router.get('/api/v1/admin/academic-access-requests', ({ req, res, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Admin'], db, { resource: 'admin/academic-access-requests', requestId });
+  router.get('/api/v1/admin/academic-access-requests', async ({ req, res, requestId }) => {
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Admin'], db, { resource: 'admin/academic-access-requests', requestId });
 
-    const rows = db.prepare(`
+    const rows = await db.all(`
       SELECT r.*, u.fullName AS requesterName, a.fullName AS approverName
       FROM academic_access_requests r
       LEFT JOIN users u ON u.id = r.requesterId
       LEFT JOIN users a ON a.id = r.approverId
       ORDER BY r.createdAt DESC
-    `).all();
+    `);
     sendJson(res, 200, { items: rows });
   });
 
-  // POST /api/v1/admin/academic-access-requests (Admin tạo yêu cầu Break-glass 24h)
+  // POST /api/v1/admin/academic-access-requests
   router.post('/api/v1/admin/academic-access-requests', async ({ req, res, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Admin'], db, { resource: 'admin/academic-access-requests', requestId });
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Admin'], db, { resource: 'admin/academic-access-requests', requestId });
 
     const body = await readJsonBody(req);
     const reason = String(body.reason || '').trim();
@@ -94,20 +95,21 @@ export function registerAdminRoutes(router, db) {
 
     const id = makeId('bg');
     const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO academic_access_requests (
+    await db.run(
+      `INSERT INTO academic_access_requests (
         id, requesterId, targetClassId, targetAssignmentId, targetSubmissionId,
         reason, requestedHours, status, createdAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
-    `).run(
-      id, user.id,
-      body.targetClassId || null,
-      body.targetAssignmentId || null,
-      body.targetSubmissionId || null,
-      reason, requestedHours, now
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)`,
+      [
+        id, user.id,
+        body.targetClassId || null,
+        body.targetAssignmentId || null,
+        body.targetSubmissionId || null,
+        reason, requestedHours, now,
+      ]
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'ADMIN_BREAK_GLASS_REQUESTED',
       actorId: user.id,
       role: user.role,
@@ -130,10 +132,10 @@ export function registerAdminRoutes(router, db) {
     });
   });
 
-  // POST /api/v1/admin/academic-access-requests/:id/approve (AT-ADMIN-01: cấm tự duyệt!)
+  // POST /api/v1/admin/academic-access-requests/:id/approve
   router.post('/api/v1/admin/academic-access-requests/:id/approve', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Admin'], db, { resource: `break_glass:${params.id}/approve`, requestId });
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Admin'], db, { resource: `break_glass:${params.id}/approve`, requestId });
 
     if (!hasSubPermission(user, 'canApproveBreakGlass')) {
       throw new ApiError(
@@ -143,15 +145,14 @@ export function registerAdminRoutes(router, db) {
       );
     }
 
-    const reqRow = db.prepare('SELECT * FROM academic_access_requests WHERE id = ?').get(params.id);
+    const reqRow = await db.get('SELECT * FROM academic_access_requests WHERE id = ?', [params.id]);
     if (!reqRow) throw new ApiError(404, 'REQUEST_NOT_FOUND', 'Không tìm thấy yêu cầu Break-glass.');
     if (reqRow.status !== 'PENDING') {
       throw new ApiError(409, 'INVALID_STATE', `Yêu cầu đang ở trạng thái ${reqRow.status}.`);
     }
 
-    // Kiểm soát chéo 2 người: nghiêm cấm tự duyệt chính mình (v1.6)
     if (reqRow.requesterId === user.id) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         event: 'ADMIN_BREAK_GLASS_SELF_APPROVAL_BLOCKED',
         actorId: user.id,
         role: user.role,
@@ -173,13 +174,14 @@ export function registerAdminRoutes(router, db) {
     const decidedAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + Number(reqRow.requestedHours) * 3600 * 1000).toISOString();
 
-    db.prepare(`
-      UPDATE academic_access_requests
-      SET status = 'APPROVED', approverId = ?, decisionReason = ?, decidedAt = ?, expiresAt = ?
-      WHERE id = ?
-    `).run(user.id, decisionReason, decidedAt, expiresAt, reqRow.id);
+    await db.run(
+      `UPDATE academic_access_requests
+       SET status = 'APPROVED', approverId = ?, decisionReason = ?, decidedAt = ?, expiresAt = ?
+       WHERE id = ?`,
+      [user.id, decisionReason, decidedAt, expiresAt, reqRow.id]
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'ADMIN_BREAK_GLASS_APPROVED',
       actorId: user.id,
       role: user.role,
@@ -210,13 +212,13 @@ export function registerAdminRoutes(router, db) {
 
   // POST /api/v1/admin/academic-access-requests/:id/reject
   router.post('/api/v1/admin/academic-access-requests/:id/reject', async ({ req, res, params, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Admin'], db, { resource: `break_glass:${params.id}/reject`, requestId });
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Admin'], db, { resource: `break_glass:${params.id}/reject`, requestId });
     if (!hasSubPermission(user, 'canApproveBreakGlass')) {
       throw new ApiError(403, 'FORBIDDEN', 'Cần quyền phụ canApproveBreakGlass để từ chối Break-glass.');
     }
 
-    const reqRow = db.prepare('SELECT * FROM academic_access_requests WHERE id = ?').get(params.id);
+    const reqRow = await db.get('SELECT * FROM academic_access_requests WHERE id = ?', [params.id]);
     if (!reqRow) throw new ApiError(404, 'REQUEST_NOT_FOUND', 'Không tìm thấy yêu cầu Break-glass.');
     if (reqRow.status !== 'PENDING') {
       throw new ApiError(409, 'INVALID_STATE', `Yêu cầu đang ở trạng thái ${reqRow.status}.`);
@@ -227,13 +229,14 @@ export function registerAdminRoutes(router, db) {
     if (!reason) throw new ApiError(400, 'VALIDATION_ERROR', 'Cần nhập lý do từ chối.');
 
     const decidedAt = new Date().toISOString();
-    db.prepare(`
-      UPDATE academic_access_requests
-      SET status = 'REJECTED', approverId = ?, decisionReason = ?, decidedAt = ?
-      WHERE id = ?
-    `).run(user.id, reason, decidedAt, reqRow.id);
+    await db.run(
+      `UPDATE academic_access_requests
+       SET status = 'REJECTED', approverId = ?, decisionReason = ?, decidedAt = ?
+       WHERE id = ?`,
+      [user.id, reason, decidedAt, reqRow.id]
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       event: 'ADMIN_BREAK_GLASS_REJECTED',
       actorId: user.id,
       role: user.role,
@@ -246,12 +249,12 @@ export function registerAdminRoutes(router, db) {
     sendJson(res, 200, { id: reqRow.id, status: 'REJECTED', approverId: user.id, decisionReason: reason });
   });
 
-  // GET /api/v1/admin/audit-logs (NFR-AUD-02: online 12 tháng, archive 3–5 năm)
-  router.get('/api/v1/admin/audit-logs', ({ req, res, query, requestId }) => {
-    const user = requireAuth(req, db);
-    requireRole(user, ['Admin'], db, { resource: 'admin/audit-logs', requestId });
+  // GET /api/v1/admin/audit-logs
+  router.get('/api/v1/admin/audit-logs', async ({ req, res, query, requestId }) => {
+    const user = await requireAuth(req, db);
+    await requireRole(user, ['Admin'], db, { resource: 'admin/audit-logs', requestId });
 
-    const items = listAuditLogs(db, {
+    const items = await listAuditLogs(db, {
       classId: query.get('classId') || undefined,
       assignmentId: query.get('assignmentId') || undefined,
       actorId: query.get('actorId') || undefined,
@@ -269,15 +272,16 @@ export function registerAdminRoutes(router, db) {
     });
   });
 
-  // GET /api/v1/health (dùng cho Render health check)
+  // GET /api/v1/health (Render health check kèm trạng thái dialect DB)
   router.get('/api/v1/health', ({ res }) => {
-    sendJson(res, 200, { status: 'ok', version: CONFIG.APP_VERSION });
+    sendJson(res, 200, { status: 'ok', version: CONFIG.APP_VERSION, db: db.dialect });
   });
 
-  // GET /api/v1/config/public (hiển thị thông số v1.6 cho Web Portal & Desktop Client)
+  // GET /api/v1/config/public
   router.get('/api/v1/config/public', ({ res }) => {
     sendJson(res, 200, {
       appVersion: CONFIG.APP_VERSION,
+      dbDialect: db.dialect,
       maxTakeoversDefault: CONFIG.MAX_TAKEOVERS_DEFAULT,
       maxTakeoversRange: [CONFIG.MAX_TAKEOVERS_MIN, CONFIG.MAX_TAKEOVERS_MAX],
       uploadGraceWindowSeconds: CONFIG.UPLOAD_GRACE_WINDOW_SECONDS,
